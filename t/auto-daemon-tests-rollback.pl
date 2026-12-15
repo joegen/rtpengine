@@ -483,4 +483,43 @@ is_deeply($sym_restored->{tags}{$sym_b}{medias},
 	$sym_committed->{tags}{$sym_b}{medias},
 	'the far side is restored, not just the shared caller');
 
+# --- o= versioning survives a rollback ---
+#
+# A rejected offer was still sent, so it stays the previous SDP (RFC 3264 8,
+# RFC 6337 5.2.5): the next offer with a different body gets its version plus
+# one and never its version again; an identical re-offer keeps the version.
+sub origin_version {
+	my ($sdp) = @_;
+	my ($v) = $sdp =~ /^o=\S+ \S+ (\d+) /m;
+	return $v;
+}
+new_call;
+my @version_flags = (replace => ['origin-full', 'SDP-version']);
+rtpe_req('offer', 'version: initial offer', {
+	'from-tag' => ft(), flags => ['track-state'], @version_flags,
+	sdp => sdp('198.51.100.140', 19000, 0, 'sendrecv'),
+});
+rtpe_req('answer', 'version: initial answer', {
+	'from-tag' => ft(), 'to-tag' => tt(), @version_flags,
+	sdp => sdp('198.51.100.141', 19010, 0, 'sendrecv'),
+});
+my $ver_rejected = rtpe_req('offer', 'version: rejected offer', {
+	'from-tag' => ft(), 'to-tag' => tt(), @version_flags,
+	sdp => sdp('198.51.100.140', 19000, 8, 'sendrecv'),
+});
+is(rollback()->{'rolled-back'}, 1, 'version: rejected offer rolled back');
+my $ver_next = rtpe_req('offer', 'version: next different offer', {
+	'from-tag' => ft(), 'to-tag' => tt(), @version_flags,
+	sdp => sdp('198.51.100.140', 19000, 0, 'sendonly'),
+});
+is(origin_version($ver_next->{sdp}), origin_version($ver_rejected->{sdp}) + 1,
+	'a different SDP after a rollback gets a new version');
+is(rollback()->{'rolled-back'}, 1, 'version: second offer rolled back');
+my $ver_same = rtpe_req('offer', 'version: identical re-offer', {
+	'from-tag' => ft(), 'to-tag' => tt(), @version_flags,
+	sdp => sdp('198.51.100.140', 19000, 0, 'sendonly'),
+});
+is(origin_version($ver_same->{sdp}), origin_version($ver_next->{sdp}),
+	'an identical SDP after a rollback keeps its version');
+
 done_testing;

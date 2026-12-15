@@ -3439,7 +3439,16 @@ static void snapshot_apply_monologue(struct call_monologue *ml, const struct red
 	int64_t iv;
 	str s;
 
+	// the rejected offer was sent, so it stays the previous SDP for o= versioning
+	// (RFC 3264 8, RFC 6337 5.2.5): keep the version counter and last_out_sdp,
+	// or the next different SDP reuses the rejected offer's version
+	bool orig_out_parsed = ml->sdp_orig_out.parsed;
+	unsigned long long orig_out_version = ml->sdp_orig_out.version_num;
+
 	redis_decode_monologue_sdp(ml, rh);
+	if (orig_out_parsed && ml->sdp_orig_out.parsed
+			&& orig_out_version > ml->sdp_orig_out.version_num)
+		ml->sdp_orig_out.version_num = orig_out_version;
 
 	if (!redis_hash_get_str(&s, rh, "desired_family"))
 		ml->desired_family = get_socket_family_rfc(&s);
@@ -3448,10 +3457,6 @@ static void snapshot_apply_monologue(struct call_monologue *ml, const struct red
 		ml->logical_intf = get_logical_interface(NULL, ml->desired_family, 0);
 	if (!redis_hash_get_int64_t(&iv, rh, "ml_flags"))
 		atomic64_set_na(&ml->ml_flags, (uint64_t) iv);
-	if (ml->last_out_sdp)
-		g_string_free(ml->last_out_sdp, TRUE);
-	ml->last_out_sdp = !redis_hash_get_str(&s, rh, "last_out_sdp")
-		? g_string_new_len(s.s, s.len) : NULL;
 }
 
 static const char *snapshot_count_iter(str *val, unsigned int idx, helper_arg arg) {
