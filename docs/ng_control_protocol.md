@@ -567,6 +567,14 @@ Optionally included keys are:
         `accept-legacy` (see below) should also be given in all signalling
         exchanges.
 
+    - `offer-legacy-reverse`
+
+        Same as `offer-legacy`, but each duplicated media section is printed
+        with the SRTP section first and the plain RTP copy after it. With
+        `accept-legacy`, an answer to such an offer may accept either section:
+        an accepted SRTP section followed by a rejected RTP section, or a
+        rejected SRTP section followed by an accepted RTP section.
+
 	- `accept-RFC`
 
 		When processing a non-OSRTP answer in response to an OSRTP offer, accept the

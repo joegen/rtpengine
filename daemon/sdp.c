@@ -1892,6 +1892,16 @@ static bool legacy_osrtp_accept(struct stream_params *sp, sdp_streams_q *streams
 			sp_free(sp);
 			return true;
 		}
+		// or is it a rejected SRTP with a non-rejected RTP counterpart after it?
+		if (sp->rtp_endpoint.port) {
+			// throw the rejected SRTP section away and retain the RTP one
+			t_queue_pop_tail(streams);
+			sp_free(last);
+
+			sp->index--;
+			(*num)--;
+			return false;
+		}
 	}
 
 	return false;
@@ -3358,7 +3368,8 @@ static void sdp_out_handle_osrtp1(GString *out, struct call_media *media,
 	if (MEDIA_ISSET(media, LEGACY_OSRTP) && !MEDIA_ISSET(media, LEGACY_OSRTP_REV))
 		/* generate rejected m= line for accepted legacy OSRTP */
 		sdp_out_add_osrtp_media(out, media, prtp, NULL);
-	else if(flags->osrtp_offer_legacy && (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ)) {
+	else if(flags->osrtp_offer_legacy && !flags->osrtp_offer_legacy_rev
+			&& (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ)) {
 		const struct transport_protocol *proto = media->protocol;
 		media->protocol = prtp;
 
@@ -3370,9 +3381,12 @@ static void sdp_out_handle_osrtp1(GString *out, struct call_media *media,
 	}
 }
 
-__attribute__((nonnull(1, 2)))
+__attribute__((nonnull(1, 2, 4, 6, 7)))
 static void sdp_out_handle_osrtp2(GString *out, struct call_media *media,
-		const struct transport_protocol *prtp)
+		struct call_media *source_media,
+		const endpoint_t *address, const struct transport_protocol *prtp,
+		struct packet_stream *rtp_ps,
+		sdp_ng_flags *flags)
 {
 	if (!prtp)
 		return;
@@ -3380,6 +3394,18 @@ static void sdp_out_handle_osrtp2(GString *out, struct call_media *media,
 	if (MEDIA_ISSET(media, LEGACY_OSRTP) && MEDIA_ISSET(media, LEGACY_OSRTP_REV))
 		/* generate rejected m= line for accepted legacy OSRTP */
 		sdp_out_add_osrtp_media(out, media, prtp, 0);
+	else if (flags->osrtp_offer_legacy && flags->osrtp_offer_legacy_rev
+			&& !MEDIA_ISSET(media, LEGACY_OSRTP)
+			&& (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ)) {
+		/* reversed legacy OSRTP offer: the plain RTP copy follows the SRTP section */
+		const struct transport_protocol *proto = media->protocol;
+		media->protocol = prtp;
+
+		sdp_out_add_osrtp_media(out, media, prtp, address);
+		print_sdp_media_section(out, media, address, NULL, source_media, rtp_ps, flags);
+
+		media->protocol = proto;
+	}
 }
 
 /**
@@ -3570,7 +3596,7 @@ bool sdp_create(str *out, struct call_monologue *monologue, sdp_ng_flags *flags)
 				rtp_ps, flags);
 
 		/* handle second OSRTP part */
-		sdp_out_handle_osrtp2(s, media, prtp);
+		sdp_out_handle_osrtp2(s, media, source_media, &sdp_address, prtp, rtp_ps, flags);
 
 		/* ADD arbitrary SDP manipulations for audio/video media sessions */
 		struct sdp_manipulations *sdp_manipulations = sdp_manipulations_get_by_id(flags->sdp_manipulations, media->type_id);

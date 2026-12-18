@@ -118,6 +118,10 @@ static const char *ng_osrtp_option(str *s, unsigned int idx, helper_arg arg) {
 		case CSH_LOOKUP("offer-legacy"):
 			out->osrtp_offer_legacy = true;
 			break;
+		case CSH_LOOKUP("offer-legacy-reverse"):
+			out->osrtp_offer_legacy = true;
+			out->osrtp_offer_legacy_rev = true;
+			break;
 		case CSH_LOOKUP("offer"):
 		case CSH_LOOKUP("offer-RFC"):
 		case CSH_LOOKUP("offer-rfc"):

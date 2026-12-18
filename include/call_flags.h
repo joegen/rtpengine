@@ -249,6 +249,7 @@ RTPE_NG_FLAGS_STR_CASE_HT_PARAMS
 	             osrtp_accept_rfc:1,
 	             osrtp_offer:1,
 	             osrtp_offer_legacy:1,
+	             osrtp_offer_legacy_rev:1,
 	             reset:1,
 		     egress:1,
 		     siprec:1,
