@@ -222,6 +222,7 @@ enum {
 #define MEDIA_FLAG_BUNDLE_ONLY			(1LL << 40)
 #define MEDIA_FLAG_AUDIO_PLAYER_IMPLICIT	(1LL << 41)
 #define MEDIA_FLAG_ICE2				SHARED_FLAG_ICE2
+#define MEDIA_FLAG_OSRTP_SINGLE			(1LL << 44)
 
 /* struct call_monologue */
 #define ML_FLAG_REC_FORWARDING			(1LL << 16)

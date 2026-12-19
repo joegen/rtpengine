@@ -1896,9 +1896,11 @@ static bool legacy_osrtp_accept(struct stream_params *sp, sdp_streams_q *streams
 		// or is it a rejected SRTP with a non-rejected RTP counterpart after it?
 		if (sp->rtp_endpoint.port) {
 			// throw the rejected SRTP section away and retain the RTP one, remembering the RTP choice
+			// and that the SRTP section came first
 			t_queue_pop_tail(streams);
 			sp_free(last);
 			SP_SET(sp, LEGACY_OSRTP_RTP);
+			SP_SET(sp, LEGACY_OSRTP_REV);
 
 			sp->index--;
 			(*num)--;
@@ -3367,6 +3369,60 @@ static bool sdp_out_osrtp_offer_legacy_rev(const sdp_ng_flags *flags)
 		&& (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ);
 }
 
+/**
+ * True when the last SDP from the side of this media was a legacy OSRTP pair with the plain RTP section first.
+ */
+__attribute__((nonnull(1)))
+static bool sdp_out_osrtp_rtp_first(struct call_media *media)
+{
+	return (MEDIA_ISSET(media, LEGACY_OSRTP) || MEDIA_ISSET(media, LEGACY_OSRTP_RTP))
+		&& !MEDIA_ISSET(media, LEGACY_OSRTP_REV);
+}
+
+/**
+ * The SRTP protocol of the rejected SRTP section to print in an answer toward a side whose offer had a rejected
+ * SRTP section next to the plain RTP one it kept (LEGACY_OSRTP_RTP), so the answer has the same m-lines as the
+ * offer (RFC 3264 section 6). NULL when there is none to print.
+ */
+__attribute__((nonnull(1, 2)))
+static const struct transport_protocol *sdp_out_osrtp_rejected_srtp(struct call_media *media,
+		const sdp_ng_flags *flags)
+{
+	if (flags->opmode != OP_ANSWER || !MEDIA_ISSET(media, LEGACY_OSRTP_RTP))
+		return NULL;
+	if (!media->protocol)
+		return NULL;
+	/* the plain SRTP form, not the RFC 8643 OSRTP form (osrtp_proto), which is also printed as RTP/AVP */
+	switch (media->protocol->index) {
+		case PROTO_RTP_AVP:
+			return &transport_protocols[PROTO_RTP_SAVP];
+		case PROTO_RTP_AVPF:
+			return &transport_protocols[PROTO_RTP_SAVPF];
+		default:
+			return NULL;
+	}
+}
+
+/**
+ * Prints an active plain RTP copy of the media section.
+ */
+__attribute__((nonnull(1, 2, 4, 5, 6, 7)))
+static void sdp_out_osrtp_plain_copy(GString *out, struct call_media *media,
+		struct call_media *source_media,
+		const endpoint_t *address, const struct transport_protocol *prtp,
+		struct packet_stream *rtp_ps,
+		sdp_ng_flags *flags)
+{
+	const struct transport_protocol *proto = media->protocol;
+	media->protocol = prtp;
+
+	sdp_out_add_osrtp_media(out, media, prtp, address);
+	/* print media level attributes */
+	print_sdp_media_section(out, media, address, NULL, source_media, rtp_ps, flags);
+
+	media->protocol = proto;
+}
+
 __attribute__((nonnull(1, 2, 4, 6, 7)))
 static void sdp_out_handle_osrtp1(GString *out, struct call_media *media,
 		struct call_media *source_media,
@@ -3374,27 +3430,29 @@ static void sdp_out_handle_osrtp1(GString *out, struct call_media *media,
 		struct packet_stream *rtp_ps,
 		sdp_ng_flags *flags)
 {
-	if (!prtp)
+	/* reversed legacy OSRTP offer: the plain RTP copy goes first only toward a side whose last pair had it
+	 * first, so each m-line keeps its transport; otherwise it follows the SRTP section (see
+	 * sdp_out_handle_osrtp2). Nothing is added toward a side with a single m-line. */
+	if (sdp_out_osrtp_offer_legacy_rev(flags)) {
+		if (prtp && !MEDIA_ISSET(media, OSRTP_SINGLE) && sdp_out_osrtp_rtp_first(media))
+			sdp_out_osrtp_plain_copy(out, media, source_media, address, prtp, rtp_ps, flags);
 		return;
+	}
 
-	/* reversed legacy OSRTP offer: nothing goes before the SRTP section (see sdp_out_handle_osrtp2) */
-	if (sdp_out_osrtp_offer_legacy_rev(flags))
+	if (!prtp) {
+		/* answer: the rejected SRTP section that came before the kept plain RTP section */
+		const struct transport_protocol *srtp = sdp_out_osrtp_rejected_srtp(media, flags);
+		if (srtp && MEDIA_ISSET(media, LEGACY_OSRTP_REV))
+			sdp_out_add_osrtp_media(out, media, srtp, NULL);
 		return;
+	}
 
 	if (MEDIA_ISSET(media, LEGACY_OSRTP) && !MEDIA_ISSET(media, LEGACY_OSRTP_REV))
 		/* generate rejected m= line for accepted legacy OSRTP */
 		sdp_out_add_osrtp_media(out, media, prtp, NULL);
 	else if(flags->osrtp_offer_legacy && !flags->osrtp_offer_legacy_rev
-			&& (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ)) {
-		const struct transport_protocol *proto = media->protocol;
-		media->protocol = prtp;
-
-		sdp_out_add_osrtp_media(out, media, prtp, address);
-		/* print media level attributes */
-		print_sdp_media_section(out, media, address, NULL, source_media, rtp_ps, flags);
-
-		media->protocol = proto;
-	}
+			&& (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ))
+		sdp_out_osrtp_plain_copy(out, media, source_media, address, prtp, rtp_ps, flags);
 }
 
 __attribute__((nonnull(1, 2, 4, 6, 7)))
@@ -3404,21 +3462,24 @@ static void sdp_out_handle_osrtp2(GString *out, struct call_media *media,
 		struct packet_stream *rtp_ps,
 		sdp_ng_flags *flags)
 {
-	if (!prtp)
-		return;
-
 	if (sdp_out_osrtp_offer_legacy_rev(flags)) {
 		/* reversed legacy OSRTP offer: an active plain RTP copy follows the SRTP section, also in a
-		 * re-offer after the peer accepted the pair with the SRTP section (LEGACY_OSRTP set) */
-		const struct transport_protocol *proto = media->protocol;
-		media->protocol = prtp;
-
-		sdp_out_add_osrtp_media(out, media, prtp, address);
-		print_sdp_media_section(out, media, address, NULL, source_media, rtp_ps, flags);
-
-		media->protocol = proto;
+		 * re-offer after the peer accepted the pair with either section; not toward a side with a single
+		 * m-line, and not when the copy went first (see sdp_out_handle_osrtp1) */
+		if (prtp && !MEDIA_ISSET(media, OSRTP_SINGLE) && !sdp_out_osrtp_rtp_first(media))
+			sdp_out_osrtp_plain_copy(out, media, source_media, address, prtp, rtp_ps, flags);
+		return;
 	}
-	else if (MEDIA_ISSET(media, LEGACY_OSRTP) && MEDIA_ISSET(media, LEGACY_OSRTP_REV))
+
+	if (!prtp) {
+		/* answer: the rejected SRTP section that came after the kept plain RTP section */
+		const struct transport_protocol *srtp = sdp_out_osrtp_rejected_srtp(media, flags);
+		if (srtp && !MEDIA_ISSET(media, LEGACY_OSRTP_REV))
+			sdp_out_add_osrtp_media(out, media, srtp, NULL);
+		return;
+	}
+
+	if (MEDIA_ISSET(media, LEGACY_OSRTP) && MEDIA_ISSET(media, LEGACY_OSRTP_REV))
 		/* generate rejected m= line for accepted legacy OSRTP */
 		sdp_out_add_osrtp_media(out, media, prtp, 0);
 }

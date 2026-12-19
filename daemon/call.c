@@ -2372,14 +2372,17 @@ __attribute__((nonnull(1, 2, 3, 4)))
 static void media_set_protocol(struct call_media *media, struct call_media *other_media,
 		struct stream_params *sp, sdp_ng_flags *flags)
 {
-	/* An offer made with OSRTP offer-legacy-reverse toward a side that agreed to plain RTP without a legacy
-	 * OSRTP pair keeps plain RTP for that side: a re-offer must keep the m-line count and each m-line's
-	 * transport (RFC 3264 section 8), so it gets neither the SRTP override nor the pair. */
-	const struct transport_protocol *keep_plain = NULL;
+	/* An offer made with OSRTP offer-legacy-reverse toward a side that last sent a single RTP-based m-line
+	 * (no legacy OSRTP pair) keeps that one m-line and its transport for that side: a re-offer must keep the
+	 * m-line count and each m-line's transport (RFC 3264 section 8). Plain RTP gets neither the SRTP override
+	 * nor the pair; SRTP gets no plain RTP copy (OSRTP_SINGLE, read by the SDP output). A first offer (no
+	 * protocol known yet) is not affected. */
+	const struct transport_protocol *keep_single = NULL;
 	if (flags->opmode == OP_OFFER && flags->osrtp_offer_legacy && flags->osrtp_offer_legacy_rev
-			&& media->protocol && media->protocol->rtp && !media->protocol->srtp
+			&& media->protocol && media->protocol->rtp
 			&& !MEDIA_ISSET(media, LEGACY_OSRTP) && !MEDIA_ISSET(media, LEGACY_OSRTP_RTP))
-		keep_plain = media->protocol;
+		keep_single = media->protocol;
+	MEDIA_CLEAR(media, OSRTP_SINGLE);
 
 	/* deduct protocol from stream parameters received */
 	memory_arena_str_cpy_free(&other_media->protocol_str, &sp->protocol_str);
@@ -2432,8 +2435,10 @@ static void media_set_protocol(struct call_media *media, struct call_media *othe
 			&& proto_is_rtp(other_media->protocol))
 		media->protocol = flags->transport_protocol;
 
-	if (keep_plain && proto_is_rtp(other_media->protocol))
-		media->protocol = keep_plain;
+	if (keep_single && proto_is_rtp(other_media->protocol)) {
+		media->protocol = keep_single;
+		MEDIA_SET(media, OSRTP_SINGLE);
+	}
 
 	// OSRTP offer requested?
 	if (media->protocol && media->protocol->rtp && !media->protocol->srtp
