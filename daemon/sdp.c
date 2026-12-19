@@ -1877,7 +1877,8 @@ static bool legacy_osrtp_accept(struct stream_params *sp, sdp_streams_q *streams
 
 		// or is it a rejected SRTP with a non-rejected RTP counterpart?
 		if (!sp->rtp_endpoint.port && last->rtp_endpoint.port) {
-			// just throw the rejected SRTP section away
+			// just throw the rejected SRTP section away, and remember the RTP choice
+			SP_SET(last, LEGACY_OSRTP_RTP);
 			sp_free(sp);
 			return true;
 		}
@@ -1894,9 +1895,10 @@ static bool legacy_osrtp_accept(struct stream_params *sp, sdp_streams_q *streams
 		}
 		// or is it a rejected SRTP with a non-rejected RTP counterpart after it?
 		if (sp->rtp_endpoint.port) {
-			// throw the rejected SRTP section away and retain the RTP one
+			// throw the rejected SRTP section away and retain the RTP one, remembering the RTP choice
 			t_queue_pop_tail(streams);
 			sp_free(last);
+			SP_SET(sp, LEGACY_OSRTP_RTP);
 
 			sp->index--;
 			(*num)--;

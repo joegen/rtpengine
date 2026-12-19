@@ -997,6 +997,7 @@ static void ng_stats_media(ng_command_ctx_t *ctx, parser_arg list, const struct 
 	BF_M("audio player", AUDIO_PLAYER);
 	BF_M("legacy OSRTP", LEGACY_OSRTP);
 	BF_M("reverse legacy OSRTP", LEGACY_OSRTP_REV);
+	BF_M("legacy OSRTP RTP chosen", LEGACY_OSRTP_RTP);
 	BF_M("transcoding", TRANSCODING);
 	BF_M("block egress", BLOCK_EGRESS);
 

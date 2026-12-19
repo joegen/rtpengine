@@ -573,7 +573,10 @@ Optionally included keys are:
         with the SRTP section first and the plain RTP copy after it. With
         `accept-legacy`, an answer to such an offer may accept either section:
         an accepted SRTP section followed by a rejected RTP section, or a
-        rejected SRTP section followed by an accepted RTP section.
+        rejected SRTP section followed by an accepted RTP section. In a
+        re-offer, the plain RTP copy stays active. A re-offer toward a side
+        that agreed to plain RTP without such a pair keeps a single plain RTP
+        section for it (RFC 3264 section 8), with no SRTP and no copy.
 
 	- `accept-RFC`
 
