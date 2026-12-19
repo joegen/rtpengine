@@ -3355,6 +3355,16 @@ static bool sdp_out_add_media(GString *out, struct call_media *media,
 	return true;
 }
 
+/**
+ * True for an offer made with OSRTP "offer-legacy-reverse".
+ */
+__attribute__((nonnull(1)))
+static bool sdp_out_osrtp_offer_legacy_rev(const sdp_ng_flags *flags)
+{
+	return flags->osrtp_offer_legacy && flags->osrtp_offer_legacy_rev
+		&& (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ);
+}
+
 __attribute__((nonnull(1, 2, 4, 6, 7)))
 static void sdp_out_handle_osrtp1(GString *out, struct call_media *media,
 		struct call_media *source_media,
@@ -3363,6 +3373,10 @@ static void sdp_out_handle_osrtp1(GString *out, struct call_media *media,
 		sdp_ng_flags *flags)
 {
 	if (!prtp)
+		return;
+
+	/* reversed legacy OSRTP offer: nothing goes before the SRTP section (see sdp_out_handle_osrtp2) */
+	if (sdp_out_osrtp_offer_legacy_rev(flags))
 		return;
 
 	if (MEDIA_ISSET(media, LEGACY_OSRTP) && !MEDIA_ISSET(media, LEGACY_OSRTP_REV))
@@ -3391,13 +3405,9 @@ static void sdp_out_handle_osrtp2(GString *out, struct call_media *media,
 	if (!prtp)
 		return;
 
-	if (MEDIA_ISSET(media, LEGACY_OSRTP) && MEDIA_ISSET(media, LEGACY_OSRTP_REV))
-		/* generate rejected m= line for accepted legacy OSRTP */
-		sdp_out_add_osrtp_media(out, media, prtp, 0);
-	else if (flags->osrtp_offer_legacy && flags->osrtp_offer_legacy_rev
-			&& !MEDIA_ISSET(media, LEGACY_OSRTP)
-			&& (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ)) {
-		/* reversed legacy OSRTP offer: the plain RTP copy follows the SRTP section */
+	if (sdp_out_osrtp_offer_legacy_rev(flags)) {
+		/* reversed legacy OSRTP offer: an active plain RTP copy follows the SRTP section, also in a
+		 * re-offer after the peer accepted the pair with the SRTP section (LEGACY_OSRTP set) */
 		const struct transport_protocol *proto = media->protocol;
 		media->protocol = prtp;
 
@@ -3406,6 +3416,9 @@ static void sdp_out_handle_osrtp2(GString *out, struct call_media *media,
 
 		media->protocol = proto;
 	}
+	else if (MEDIA_ISSET(media, LEGACY_OSRTP) && MEDIA_ISSET(media, LEGACY_OSRTP_REV))
+		/* generate rejected m= line for accepted legacy OSRTP */
+		sdp_out_add_osrtp_media(out, media, prtp, 0);
 }
 
 /**
