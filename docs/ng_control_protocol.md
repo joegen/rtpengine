@@ -1255,6 +1255,25 @@ Spaces in each string may be replaced by hyphens.
 	own version of them based on other media parameters (e.g. a media section with
 	a zero IP address would come out as `sendonly` or `inactive`).
 
+* `strict answer direction`
+
+	Acts on answers only. Changes the media direction attribute printed in the answer in
+	two ways:
+
+	1. The direction is limited to what the offer allows (RFC 3264 section 6.1). For
+	example, an answer of `sendrecv` to a `recvonly` offer is printed as `sendonly`.
+
+	2. The answer to a `sendrecv` offer is never one-way: `sendonly` and `recvonly` are
+	printed as `inactive`. This is stricter than RFC 3264, for peers that accept only
+	`inactive` as a hold.
+
+	Only the printed attribute changes. Media forwarding still follows the direction
+	received from each side. If the offer is not known (e.g. the call was restored from
+	Redis before it was answered), it is taken as `sendrecv`.
+
+	Only the direction attribute of the offer is used, not a zero connection address. The
+	flag has no effect together with `original sendrecv`.
+
 * `pad crypto`
 
 	Legacy alias to SDES=pad.

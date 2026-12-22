@@ -2789,15 +2789,30 @@ dup:
 	monologue->last_out_sdp = g_string_new_len(s->str, s->len);
 }
 
+static const char *sdp_sendrecv_name(bool send, bool recv) {
+	if (send)
+		return recv ? "sendrecv" : "sendonly";
+	return recv ? "recvonly" : "inactive";
+}
+
 const char *sdp_get_sendrecv(struct call_media *media) {
-	if (MEDIA_ARESET2(media, SEND, RECV))
-		return "sendrecv";
-	else if (MEDIA_ISSET(media, SEND))
-		return "sendonly";
-	else if (MEDIA_ISSET(media, RECV))
-		return "recvonly";
-	else
-		return "inactive";
+	return sdp_sendrecv_name(MEDIA_ISSET(media, SEND), MEDIA_ISSET(media, RECV));
+}
+
+/* direction of an answer printed toward the offerer, for the "strict answer direction" flag:
+ * limited to what the offer allows, and never one-way if the offer was sendrecv.
+ * media->sp holds the offer; without one (e.g. call restored from Redis) assume sendrecv. */
+static const char *sdp_get_strict_answer_sendrecv(struct call_media *media) {
+	bool have_offer = media->sp.index != 0;
+	bool offer_send = !have_offer || SP_ISSET(&media->sp, SEND);
+	bool offer_recv = !have_offer || SP_ISSET(&media->sp, RECV);
+	bool send = MEDIA_ISSET(media, SEND) && offer_recv;
+	bool recv = MEDIA_ISSET(media, RECV) && offer_send;
+
+	if (offer_send && offer_recv && send != recv)
+		send = recv = false;
+
+	return sdp_sendrecv_name(send, recv);
 }
 
 /* Appends attributes (`a=name:value`) to the output SDP */
@@ -2967,8 +2982,10 @@ static void print_sdp_media_section(GString *s, struct call_media *media,
 			MEDIA_CLEAR(source_media, FAKE_SENDRECV);
 			MEDIA_CLEAR(source_media, REAL_SENDONLY);
 		} else {
-			append_null_attr_to_gstring(s, sdp_get_sendrecv(media), flags,
-					media->type_id);
+			const char *sendrecv = flags->opmode == OP_ANSWER && flags->strict_answer_direction
+				? sdp_get_strict_answer_sendrecv(media)
+				: sdp_get_sendrecv(media);
+			append_null_attr_to_gstring(s, sendrecv, flags, media->type_id);
 		}
 	}
 
@@ -3286,7 +3303,8 @@ static void sdp_out_add_media_connection(GString *out, struct call_media *media,
 	const char *media_conn_address_type = NULL;
 
 	/* print zeroed address */
-	if (!address || !address->family || (PS_ISSET(rtp_ps, ZERO_ADDR) && !MEDIA_ISSET(media, ICE))) {
+	if (!address || !address->family || (PS_ISSET(rtp_ps, ZERO_ADDR) && !MEDIA_ISSET(media, ICE)
+				&& !flags->replace_zero_address)) {
 		if (!address || !address->family) {
 			const struct intf_address *ifa_addr;
 			const struct local_intf *ifa;

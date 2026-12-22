@@ -370,5 +370,31 @@ $ts += 160;
 srtp_rcv($sock_a, $port_b, rtpm(8, 4, $ts, $ssrc, "\x00" x 160), $srtp_ctx_a);
 is($srtp_ctx_a->{roc}, 1, 'combined record: receiver still at ROC 1');
 
+
+# Takeover between an offer and its answer: the offer's direction is not restored,
+# so "strict answer direction" takes this recvonly offer as sendrecv. If it were kept,
+# both answers would be sendonly.
+
+new_call([qw(198.51.100.1 7304)], [qw(198.51.100.3 7306)]);
+$sdp_a = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=tester\r\nc=IN IP4 198.51.100.1\r\nt=0 0\r\n"
+	. "m=audio 7304 RTP/AVP 8\r\na=recvonly\r\n";
+$sdp_b = "v=0\r\no=- 2 1 IN IP4 198.51.100.3\r\ns=tester\r\nc=IN IP4 198.51.100.3\r\nt=0 0\r\n"
+	. "m=audio 7306 RTP/AVP 8\r\na=sendonly\r\n";
+%offer = ('call-id' => cid(), 'from-tag' => ft(), sdp => $sdp_a);
+%answer = ('call-id' => cid(), 'from-tag' => ft(), 'to-tag' => tt(), sdp => $sdp_b,
+	flags => ['strict answer direction']);
+($resp) = redis_rtpe_req('offer', 'offer before takeover', \%offer);
+
+NGCP::Rtpengine::AutoTest::shut_rtpe();
+autotest_start(@daemon_args) or die;
+
+($resp) = redis_rtpe_req('answer', 'answer after takeover', \%answer);
+is_deeply([$resp->{sdp} =~ /^a=(sendrecv|sendonly|recvonly|inactive)\r$/mg], ['inactive'],
+	"$redis_format sendonly answer to a restored recvonly offer is inactive");
+$answer{sdp} =~ s/sendonly/sendrecv/;
+($resp) = redis_rtpe_req('answer', 'second answer after takeover', \%answer);
+is_deeply([$resp->{sdp} =~ /^a=(sendrecv|sendonly|recvonly|inactive)\r$/mg], ['sendrecv'],
+	"$redis_format sendrecv answer to a restored recvonly offer is sendrecv");
+
 NGCP::Rtpengine::AutoTest::shut_rtpe();
 done_testing;

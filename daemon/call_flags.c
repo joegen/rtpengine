@@ -899,6 +899,10 @@ const char *call_ng_flags_flags(str *s, unsigned int idx, helper_arg arg) {
 		case CSH_LOOKUP("original sendrecv"):
 			out->original_sendrecv = true;
 			break;
+		case CSH_LOOKUP("strict-answer-direction"):
+		case CSH_LOOKUP("strict answer direction"):
+			out->strict_answer_direction = true;
+			break;
 		case CSH_LOOKUP("pad-crypto"):
 		case CSH_LOOKUP("pad crypto"):
 			out->sdes_pad = true;

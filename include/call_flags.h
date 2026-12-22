@@ -264,6 +264,7 @@ RTPE_NG_FLAGS_STR_CASE_HT_PARAMS
 		     inactive:1,
 	             loop_protect:1,
 	             original_sendrecv:1,
+	             strict_answer_direction:1,
 	             single_codec:1,
 		     reuse_codec:1,
 		     static_codecs:1,
