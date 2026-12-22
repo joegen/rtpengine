@@ -1566,6 +1566,16 @@ static bool reorder_sdes_preferences(sdes_q *sdes_in, const str_q *offered_order
 	for (str_list *l = offered_order->head; l; l = l->next) {
 		str * cs_name = l->data;
 
+		// lines at the insert position with this suite keep their place and their order;
+		// one that is not the first line still forces the answer, as a move does
+		while (insert_pos && crypto_params_sdes_cmp(insert_pos->data, cs_name) == 0) {
+			if (insert_pos != sdes_in->head)
+				ret = true;
+			insert_pos = insert_pos->next;
+		}
+		if (!insert_pos)
+			break;
+
 		// find matching suites in `sdes_in` after the current insert position and
 		// move them up
 		__auto_type elem = t_list_find_custom(insert_pos->next, cs_name, crypto_params_sdes_cmp);
@@ -1574,7 +1584,7 @@ static bool reorder_sdes_preferences(sdes_q *sdes_in, const str_q *offered_order
 			continue;
 
 		// found a match: remove from list at current position and insert at
-		// the insert position, then advance insert position
+		// the insert position, which stays the first place not yet taken
 		__auto_type cps_found = elem->data;
 
 		ilog(LOG_DEBUG, "Reordering suites for offerer, prioritising: %s (cps tag: %d)",
@@ -1582,7 +1592,6 @@ static bool reorder_sdes_preferences(sdes_q *sdes_in, const str_q *offered_order
 
 		t_queue_delete_link(sdes_in, elem);
 		t_queue_insert_before(sdes_in, insert_pos, cps_found);
-		insert_pos = insert_pos->next;
 
 		ret = true;
 	}
@@ -1920,6 +1929,11 @@ skip_sdes:
  * For an answer, uses the incoming received list of SDES crypto suites to prune
  * the list of (generated) outgoing crypto suites to contain only the one that was
  * accepted.
+ *
+ * If no outgoing entry has the accepted suite and tag, the first entry with the accepted
+ * suite is kept, as the peer already has its key. If the incoming SDP is an offer that
+ * we answer (OP_OFFER, OP_PUBLISH), the kept entry takes over the offer's tag, which our
+ * answer must repeat (RFC 4568 5.1.2).
  */
 static void __sdes_accept(struct call_media *media, const sdp_ng_flags *flags) {
 	if (!media->sdes_in.length)
@@ -1964,14 +1978,29 @@ static void __sdes_accept(struct call_media *media, const sdp_ng_flags *flags) {
 
 	/* currently incoming suites */
 	struct crypto_params_sdes *cps_in = media->sdes_in.head->data;
+	/* the outgoing suite to keep */
+	struct crypto_params_sdes *cps_keep = NULL;
+	for (__auto_type l = media->sdes_out.head; l; l = l->next) {
+		struct crypto_params_sdes *cps_out = l->data;
+		if (cps_out->params.crypto_suite != cps_in->params.crypto_suite)
+			continue;
+		if (cps_out->tag == cps_in->tag) {
+			cps_keep = cps_out;
+			break;
+		}
+		if (!cps_keep)
+			cps_keep = cps_out;
+	}
+
+	if (cps_keep && flags && (flags->opmode == OP_OFFER || flags->opmode == OP_PUBLISH))
+		cps_keep->tag = cps_in->tag;
+
 	/* outgoing suites */
 	__auto_type l = media->sdes_out.head;
 
 	while (l) {
 		struct crypto_params_sdes *cps_out = l->data;
-		if (cps_out->params.crypto_suite != cps_in->params.crypto_suite)
-			goto del_next;
-		if (cps_out->tag != cps_in->tag)
+		if (cps_out != cps_keep)
 			goto del_next;
 
 		/* this one's good */
