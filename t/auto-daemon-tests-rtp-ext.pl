@@ -4,7 +4,7 @@ use strict;
 use warnings;
 use NGCP::Rtpengine::Test;
 use NGCP::Rtpclient::SRTP;
-use NGCP::Rtpengine::AutoTest;
+use NGCP::Rtpengine::AutoTest qw(:DEFAULT audio_sdp media_port);
 use Test::More;
 use NGCP::Rtpclient::ICE;
 use POSIX;
@@ -4082,6 +4082,26 @@ snd($sock_b, $port_a, rtp( 8, 8000, 7000+160*0, 0x6543, "\x10" . ("\x00" x 158) 
 rcv($sock_a, $port_b, rtpm(8, 8000, 7000+160*0, 0x6543, "\x10" . ("\x00" x 158) . "\x50"));
 snd($sock_a, $port_b, rtp( 8, 1001, 3000+160*1, 0x1234, "\x10" . ("\x00" x 158) . "\x50"));
 rcv($sock_b, $port_a, rtpm(8, 1001, 3000+160*1, 0x1234, "\x10" . ("\x00" x 158) . "\x50"));
+
+
+# DTMF events: the event has to come after the header extension
+
+my $mid = "a=mid:a\r\na=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n";
+for my $case (
+	# name, added to the SDP, extension that is sent, extension that is expected
+	['no extension', '', [], []],
+	['extension, no extmap', '', [[1, 'foo']], [[1, 'foo']]],
+	['added mid', $mid, [], [[1, 'a']]],
+) {
+	my ($name, $sdp, $sent, $expected) = @$case;
+	($sock_a, $sock_b) = new_call([qw(198.51.100.14 7700)], [qw(198.51.100.14 7702)]);
+	my @codecs = ('0 PCMU/8000', '101 telephone-event/8000');
+	rtpe_req('offer', "DTMF event, $name: offer", { 'from-tag' => ft(), sdp => audio_sdp(7700, 1, @codecs) . $sdp });
+	$port_b = media_port(rtpe_req('answer', "DTMF event, $name: answer", { 'from-tag' => ft(), 'to-tag' => tt(),
+			sdp => audio_sdp(7702, 1, @codecs) . $sdp }));
+	snd($sock_a, $port_b, rtp(101 | 0x80, 1000, 3000, 0x1234, "\x05\x0a\x00\xa0", $sent));
+	rcv($sock_b, -1, rtpm(101 | 0x80, 1000, 3000, 0x1234, "\x05\x0a\x00\xa0", $expected));
+}
 
 #done_testing;NGCP::Rtpengine::AutoTest::terminate('f00');exit;
 done_testing();
