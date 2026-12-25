@@ -11,6 +11,7 @@ use MIME::Base64;
 use IO::Multiplex;
 use IO::Select;
 use IO::Socket;
+use List::Util qw(max);
 use Socket qw(MSG_DONTWAIT);
 use Test::More;
 use Time::HiRes;
@@ -541,8 +542,10 @@ sub audio_sdp {
 
 sub phone_sdp {
 	my ($phone, $port, $version, $direction) = @_;
+	# an attribute can depend on the port
+	my @attributes = map { ref($_) ? $_->($port) : $_ } @{$phone->{attributes} // []};
 	my $sdp = audio_sdp($phone->{address}, $port, $version, $direction, $phone->{formats},
-		@{$phone->{attributes} // []});
+		@attributes);
 	$sdp =~ s{RTP/AVP}{$phone->{protocol}} if $phone->{protocol};
 	return $sdp;
 }
@@ -587,8 +590,13 @@ sub sdes_key_of {
 
 sub srtp_context {
 	my ($key, $suite) = @_;
-	my %context = (suite => $NGCP::Rtpclient::SRTP::crypto_suites{$suite // $srtp_suite});
-	my @master = NGCP::Rtpclient::SRTP::decode_inline_base64($key, $context{suite});
+	$suite = $NGCP::Rtpclient::SRTP::crypto_suites{$suite // $srtp_suite};
+	return srtp_session($suite, NGCP::Rtpclient::SRTP::decode_inline_base64($key, $suite));
+}
+
+sub srtp_session {
+	my ($suite, @master) = @_;
+	my %context = (suite => $suite);
 	@context{qw(key auth salt)} = NGCP::Rtpclient::SRTP::gen_rtp_session_keys(@master);
 	@context{qw(rtcp_key rtcp_auth rtcp_salt)}
 		= NGCP::Rtpclient::SRTP::gen_rtcp_session_keys(@master);
@@ -626,6 +634,11 @@ sub srtp_decrypt {
 	return $plain;
 }
 
+sub sender_report {
+	my ($phone) = @_;
+	return pack('CCnNNNNNN', 0x80, 200, 6, $phone->{ssrc}, 0, 0, $phone->{ts}, $phone->{seq}, 0);
+}
+
 sub srtcp_encrypt {
 	my ($context, $index, $packet) = @_;
 	my ($encrypted) = NGCP::Rtpclient::SRTP::encrypt_rtcp($context->{suite},
@@ -633,12 +646,54 @@ sub srtcp_encrypt {
 	return $encrypted;
 }
 
-# the index of a packet, if its tag fits
+# the index of a packet and its sender, if the tag fits
 sub srtcp_index {
 	my ($context, $packet) = @_;
-	my (undef, $index, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtcp($context->{suite},
+	my ($plain, $index, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtcp($context->{suite},
 		@$context{qw(rtcp_key rtcp_salt rtcp_auth)}, $packet);
-	return $tag eq substr($hmac, 0, length($tag)) ? $index : ();
+	return if $tag ne substr($hmac, 0, length($tag));
+	return ($index, unpack('x4 N', $plain));
+}
+
+sub stun_username {
+	my ($packet) = @_;
+	my $attributes = substr($packet, 20);
+	while (length($attributes) >= 4) {
+		my ($type, $data) = unpack('n n/a', $attributes);
+		return $data if $type == 6;
+		substr($attributes, 0, 4 + ((length($data) + 3) & ~3), '');
+	}
+	return '';
+}
+
+# the name that rtpengine has to use when it checks the path to a phone
+sub agreed_username {
+	my ($phone) = @_;
+	return "$phone->{ice}[0]:$phone->{remote_ice}[0]";
+}
+
+# DTLS and STUN come to the same socket as RTP. DTLS records are counted by their type,
+# STUN requests by their name; the ones with the agreed name are answered.
+sub not_rtp {
+	my ($phone, $packet) = @_;
+	my $type = ord($packet);
+	if ($type >= 20) {
+		$phone->{records}{$type}++;
+	}
+	elsif (unpack('n', $packet) == 1 && $phone->{ice}) {
+		my $username = stun_username($packet);
+		$phone->{checks}{$username}++;
+		return if $username ne agreed_username($phone);
+		snd($phone->{socket}, $phone->{port}, NGCP::Rtpclient::ICE::stun_succ($phone->{port},
+			substr($packet, 8, 12), $phone->{ice}[1]));
+	}
+}
+
+sub ice_check {
+	my ($phone) = @_;
+	my ($request) = NGCP::Rtpclient::ICE::stun_req(1, 65535, 1, $phone->{ice}[0],
+		@{$phone->{remote_ice}}, 1);
+	snd($phone->{socket}, $phone->{port}, $request);
 }
 
 sub hear {
@@ -648,7 +703,15 @@ sub hear {
 	while ($select->can_read($timeout)) {
 		my $packet = '';
 		defined($phone->{socket}->recv($packet, 65535, MSG_DONTWAIT)) or last;
+		if (ord($packet) < 0x80) {
+			not_rtp($phone, $packet);
+			next;
+		}
 		my (undef, $type, $seq, $ts, $ssrc, $payload) = unpack('CCnNN a*', $packet);
+		if ($type >= 200 && $type <= 204) {
+			push @{$phone->{reports}}, $packet;
+			next;
+		}
 		my $refused = 0;
 		if ($phone->{hears_with}) {
 			my $plain = srtp_decrypt($phone->{hears_with}, $packet);
@@ -667,6 +730,7 @@ sub talk {
 	my @heard = map { [] } @phones;
 	for my $tick (1 .. $count) {
 		for my $phone (@phones) {
+			ice_check($phone) if $phone->{ice} && $tick % 10 == 1;
 			speak($phone) if $phone->{port} && !$phone->{mute}
 				&& $tick % ($phone->{every} // 1) == 0;
 		}
@@ -754,15 +818,16 @@ sub tone {
 	} 0 .. 4];
 }
 
-# a packet of PCMU or PCMA with sound: silence and faint noise do not count
-sub is_loud {
+# the level of the loudest sample of a PCMU or PCMA packet; 16 steps are 6 dB
+sub level {
 	my ($packet) = @_;
 	my $inverted = $packet->{type} == 8 ? 0x55 : 0xff;
-	return scalar(grep { (($_ ^ $inverted) & 0x7f) >= 0x30 } unpack('C*', $packet->{payload}));
+	return max(map { ($_ ^ $inverted) & 0x7f } unpack('C*', $packet->{payload}));
 }
 
 # A format that cannot be compared byte for byte: the phone sends back what it has
-# heard, and the other one, with PCMU or PCMA, has to hear the sound again.
+# heard, and the other one, with PCMU or PCMA, has to hear the sound again: silence and
+# faint noise do not count. Returns the level.
 sub sound_comes_back {
 	my ($name, $heard, $phone, $other) = @_;
 	my @back;
@@ -772,9 +837,10 @@ sub sound_comes_back {
 		push @back, hear($other, 0);
 	}
 	push @back, hear($other, 0.15);
-	my $loud = grep { is_loud($_) } @back;
+	my $loud = grep { level($_) >= 0x30 } @back;
 	ok($loud >= 10 && $loud * 2 >= @back, "$name: the sound comes back")
 		or diag("$loud of " . @back . ' packets are loud');
+	return max(0, map { level($_) } @back);
 }
 
 my @PCMU = ('0 PCMU/8000');
@@ -786,21 +852,26 @@ my ($voice_a, $voice_a_pcma) = ("\x55" x 160, "\x73" x 160);
 my ($voice_b, $voice_b_pcmu) = ("\x66" x 160, "\x4a" x 160);
 my $audio_port = 20000;
 
-# offer and answer between two phones, each with its formats, flags and attributes
+# Offer and answer between two phones, each with its formats, flags and attributes. The
+# call before is deleted, so that rtpengine does no work for it any more.
+my $call_before;
 sub agreed_call {
 	my ($name, $a, $b) = @_;
+	rtpe_req('delete', "$name: call before", { 'call-id' => $call_before, 'delete-delay' => 0 })
+		if $call_before;
 	$audio_port += 20;
 	@$a{qw(address rtp_port)} = ('198.51.100.150', $audio_port);
 	@$b{qw(address rtp_port)} = ('198.51.100.151', $audio_port + 2);
 	($a->{socket}, $b->{socket}, $a->{moved}, $b->{moved}) = new_call(
 		[$a->{address}, $audio_port], [$b->{address}, $audio_port + 2],
 		[$a->{address}, $audio_port + 4], [$b->{address}, $audio_port + 6]);
+	$call_before = cid();
 	my $offer = rtpe_req('offer', "$name: offer", {
 		'from-tag' => ft(), flags => ['track-state'], %{$a->{flags}},
 		sdp => phone_sdp($a, $a->{rtp_port}, 1, 'sendrecv'),
 	});
 	my $answer = rtpe_req('answer', "$name: answer", {
-		'from-tag' => ft(), 'to-tag' => tt(),
+		'from-tag' => ft(), 'to-tag' => tt(), %{$b->{answer_flags} // {}},
 		sdp => phone_sdp($b, $b->{rtp_port}, 1, 'sendrecv'),
 	});
 	for ([$a, $answer], [$b, $offer]) {
@@ -808,6 +879,7 @@ sub agreed_call {
 		$phone->{port} = media_port($response);
 		my $key = sdes_key_of($response->{sdp}, $phone->{suite});
 		$phone->{hears_with} = srtp_context($key, $phone->{suite}) if $key;
+		$phone->{remote_ice} = [$response->{sdp} =~ /^a=ice-(?:ufrag|pwd):(\S+)/mg];
 	}
 	return ($a, $b);
 }
@@ -1441,20 +1513,18 @@ for my $asked_by ('A', 'B') {
 for my $change ('refresh', 'move') {
 	my $name = "SRTCP index, $change";
 	my ($a, $b) = sdes_call($name, 0, 1000);
-	my ($rtcp_a, $rtcp_b) = map {
-		IO::Socket::IP->new(Type => &SOCK_DGRAM, Proto => 'udp',
-			LocalHost => $_->{address}, LocalPort => $_->{rtp_port} + 1) or die;
-	} $a, $b;
+	my ($rtcp_a, $rtcp_b) = map { rtcp_socket($_) } $a, $b;
 	my $sent = 0;
 	my @index;
 	my $reports = sub {
 		my ($count) = @_;
 		for (1 .. $count) {
-			my $report = pack('CCnNNNNNN', 0x80, 200, 6, $b->{ssrc}, 0, 0, $b->{ts}, $b->{seq}, 0);
+			my $report = sender_report($b);
 			snd($rtcp_b, $b->{port} + 1, srtcp_encrypt($b->{sends_with}, $sent++, $report));
 			IO::Select->new($rtcp_a)->can_read(0.3) or next;
 			$rtcp_a->recv(my $received, 65535, MSG_DONTWAIT);
-			push @index, srtcp_index($a->{hears_with}, $received);
+			my ($index) = srtcp_index($a->{hears_with}, $received);
+			push @index, $index if defined($index);
 		}
 	};
 	talk(5, $a, $b);
@@ -1483,6 +1553,489 @@ for my $change ('refresh', 'move') {
 	change_offer($name, 'refresh', $a, ft(), tt(), 2);
 	rolled_back($name, ft(), tt());
 	is_deeply($streams->(), [(0x1112, 0x1111) x 2], "$name, after the rollback: the same order");
+}
+
+# --- DTLS ---
+#
+# The peer keeps its connection when its change is refused. A rollback must not close it:
+# the peer would not open a new one, as its change was not accepted.
+my $dtls_cert = NGCP::Rtpclient::DTLS->new(undef, [], undef, 0)->get_cert();
+my $foreign_cert = NGCP::Rtpclient::DTLS->new(undef, [], undef, 0)->get_cert();
+my $dtls_fingerprint = NGCP::Rtpclient::DTLS::cert_fingerprint($dtls_cert);
+
+# takes what comes during a handshake
+sub RollbackHandshake::mux_input {
+	my ($self, $mux, $fh, $input) = @_;
+	if ($fh == $self->{phone}{socket} && ord($$input) < 20) {
+		not_rtp($self->{phone}, $$input);
+		$$input = '';
+		return;
+	}
+	$self->{dtls}->input($fh, $input, $mux->udp_peer($fh));
+	$mux->endloop() if $self->{dtls}{_connected};
+}
+
+# One handshake of a phone; with success it speaks with the new keys. False when there is
+# no connection after some seconds.
+sub handshake {
+	my ($phone, $cert) = @_;
+	my $mux = IO::Multiplex->new();
+	my $dtls = NGCP::Rtpclient::DTLS->new($mux, [$phone->{socket}],
+		sub { snd($phone->{socket}, $phone->{port}, $_[1]) }, 0, $cert // $dtls_cert);
+	$mux->set_callback_object(bless({ phone => $phone, dtls => $dtls }, 'RollbackHandshake'));
+	# the files that tests-preload makes for the sockets of openssl
+	my $files = $ENV{TEST_SOCKET_PATH} // '.';
+	my %files = map { $_ => 1 } glob("$files/udp:*");
+	ice_check($phone) if $phone->{ice};
+	$mux->add($phone->{socket});
+	$phone->{dtls_client} ? $dtls->connect() : $dtls->accept();
+	eval {
+		local $SIG{__DIE__};
+		local $SIG{ALRM} = sub { die("no connection\n") };
+		alarm(6);
+		$mux->loop();
+	};
+	alarm(0);
+	$mux->remove($phone->{socket});
+	if (!$dtls->{_connected}) {
+		# it waits for another try and does not end by itself
+		kill('TERM', $dtls->{_openssl_pid});
+		unlink(grep { !$files{$_} } glob("$files/udp:*"));
+		return 0;
+	}
+	# its last message can still be on the way
+	while (IO::Select->new($dtls->{_near})->can_read(0.05)) {
+		$dtls->{_near}->recv(my $record, 65535) // last;
+		snd($phone->{socket}, $phone->{port}, $record);
+	}
+	# otherwise it stays until the end, and can get the packets of a later handshake
+	$dtls->_kill_openssl_child();
+	my (undef, @keys) = $dtls->get_keys();
+	my $suite = $NGCP::Rtpclient::SRTP::crypto_suites{$srtp_suite};
+	my ($client, $server) = map { srtp_session($suite, @keys[$_, $_ + 2]) } 0, 1;
+	@$phone{qw(sends_with hears_with)} = $phone->{dtls_client} ? ($client, $server)
+		: ($server, $client);
+	return 1;
+}
+
+sub dtls_attributes {
+	my ($phone, %with) = @_;
+	my @attributes = ('setup:' . ($with{setup} // 'actpass'),
+		'fingerprint:sha-256 ' . ($with{fingerprint} // $dtls_fingerprint));
+	push @attributes, "tls-id:$with{tls_id}" if $with{tls_id};
+	push @attributes, 'rtcp-mux' unless $with{no_mux};
+	push @attributes, "crypto:1 $srtp_suite inline:$sdes_key" if $with{sdes};
+	push @attributes, "ice-ufrag:$with{ice}[0]", "ice-pwd:$with{ice}[1]",
+			sub { "candidate:1 1 UDP 2130706431 $phone->{address} $_[0] typ host" }
+		if $with{ice};
+	return \@attributes;
+}
+
+# A with DTLS, B with plain RTP; no handshake yet
+sub dtls_call {
+	my ($name, $agreed, $a, $b) = @_;
+	$a //= phone(undef, 0, 160, $voice_a, 0x1111);
+	$b //= phone(undef, 0, 160, $voice_b, 0x2222);
+	$_->{formats} //= \@PCMU for $a, $b;
+	$a->{protocol} = 'UDP/TLS/RTP/SAVP';
+	$a->{attributes} = dtls_attributes($a, %$agreed);
+	$a->{ice} = $agreed->{ice};
+	$a->{flags} = { %{$a->{flags} // {}}, 'transport-protocol' => 'RTP/AVP', ICE => 'remove',
+		SDES => 'off', 'rtcp-mux' => ['demux'],
+		flags => ['track-state', $agreed->{no_tls_id} ? 'no-tls-id' : ()] };
+	$b->{flags} = { 'transport-protocol' => $a->{protocol}, SDES => 'off' };
+	$b->{answer_flags} = { SDES => 'off', $agreed->{ice} ? () : (ICE => 'remove') };
+	return agreed_call($name, $a, $b);
+}
+
+sub other_attributes {
+	my ($phone, @with) = @_;
+	return { %$phone, attributes => dtls_attributes($phone, @with) };
+}
+
+# alerts have type 21, handshakes type 22
+sub no_records {
+	my ($name, $phone) = @_;
+	is_deeply($phone->{records} // {}, {}, "$name: no alert and no new handshake");
+}
+
+# a new connection sends its first message by a timer
+sub right_one_second_later {
+	my ($name, $phone, $a, $b) = @_;
+	Time::HiRes::sleep(1);
+	secure_sound_right("$name, one second later", 0, $a, $b);
+	no_records($name, $phone);
+}
+
+sub rtcp_socket {
+	my ($phone) = @_;
+	return IO::Socket::IP->new(Type => &SOCK_DGRAM, Proto => 'udp',
+		LocalHost => $phone->{address}, LocalPort => $phone->{rtp_port} + 1) // die;
+}
+
+# RTCP both ways between a phone with DTLS and rtcp-mux, and one with plain RTP
+sub reports_right {
+	my ($name, $phone, $other, $rtcp) = @_;
+	$phone->{reports} = [];
+	snd($rtcp, $other->{port} + 1, sender_report($other));
+	hear($phone, 0.15);
+	my ($index, $sender) = @{$phone->{reports}}
+		? srtcp_index($phone->{hears_with}, $phone->{reports}[0]) : ();
+	is($sender, $other->{ssrc}, "$name: the phone with DTLS can read the report");
+	# a phone refuses an index that it has seen with this key
+	ok(defined($index) && $index > ($phone->{hears_with}{rtcp_highest} // -1),
+		"$name: the index of the report is new");
+	$phone->{hears_with}{rtcp_highest} = $index;
+	snd($phone->{socket}, $phone->{port}, srtcp_encrypt($phone->{sends_with},
+		$phone->{reports_sent}++, sender_report($phone)));
+	my $received = '';
+	$rtcp->recv($received, 65535, MSG_DONTWAIT) if IO::Select->new($rtcp)->can_read(0.3);
+	is($received, sender_report($phone), "$name: the other phone gets the report");
+}
+
+# A plain, B with DTLS and rtcp-mux, no ICE; no handshake yet
+sub dtls_at_b {
+	my ($name, %more) = @_;
+	my $a = phone(undef, 0, 160, $voice_a, 0x1111);
+	my $b = phone(undef, 0, 160, $voice_b, 0x2222);
+	$_->{formats} = \@PCMU for $a, $b;
+	$a->{flags} = { 'transport-protocol' => 'UDP/TLS/RTP/SAVP', ICE => 'remove',
+		'rtcp-mux' => ['offer'], %more };
+	@$b{qw(protocol dtls_client)} = ('UDP/TLS/RTP/SAVP', 1);
+	$b->{attributes} = dtls_attributes($b, setup => 'active');
+	return agreed_call($name, $a, $b);
+}
+
+my @tls_id = (tls_id => 'abcdefghijklmnopqrstuvwxyz');
+my @ice = (ice => ['oldUfrag', 'oldPassword0123456789012']);
+my @new_ice = (ice => ['newUfrag', 'newPassword0123456789012']);
+
+# [name, change, what is agreed, what the refused offer has, who asks, after a rollover]
+for my $kept (
+	['refresh', 'refresh', { @tls_id }, { @tls_id }],
+	['hold', 'hold', { @tls_id }, { @tls_id }],
+	['move', 'move', { @tls_id }, { @tls_id }],
+	['refresh by B', 'refresh', { @tls_id }, undef, 'B'],
+	['refresh after a rollover', 'refresh', { @tls_id }, { @tls_id }, 'A', 1],
+	['the refused offer has the first tls-id', 'refresh', {}, { @tls_id }],
+	['the refused offer has no rtcp-mux', 'refresh', { @tls_id }, { @tls_id, no_mux => 1 }],
+	['ICE, refresh', 'refresh', { @tls_id, @ice }, { @tls_id, @ice }],
+	['ICE without tls-id, refresh', 'refresh', { @ice }, { @ice }],
+	['ICE without tls-id, hold', 'hold', { @ice }, { @ice }],
+	['ICE, hold', 'hold', { @tls_id, @ice }, { @tls_id, @ice }],
+	['ICE, move', 'move', { @tls_id, @ice }, { @tls_id, @new_ice }],
+	['ICE, move with no-tls-id', 'move', { @ice, no_tls_id => 1 }, { @new_ice }],
+	['ICE restart with no-tls-id', 'refresh', { @ice, no_tls_id => 1 }, { @new_ice }],
+) {
+	my ($case, $change, $agreed, $refused, $asked_by, $rollover) = @$kept;
+	my $name = "DTLS: $case";
+	my ($a, $b) = dtls_call($name, $agreed);
+	ok(handshake($a), "$name: connected") or next;
+	talk(5, $a, $b);
+	if ($rollover) {
+		$_->{seq} = 65500 for $a, $b;
+		talk(10, $a, $b);
+		go_on_to(0x10000 + 100, $a, $b);
+	}
+	$a->{records} = {};
+	secure_sound_right("$name, before", 0, $a, $b);
+	my ($asker, undef, $asker_tag, $other_tag) = asker($asked_by // 'A', $a, $b);
+	change_offer($name, $change, $refused ? other_attributes($a, %$refused) : $asker,
+		$asker_tag, $other_tag, 2);
+	talk(5, $a, $b);
+	$a->{checks} = {};
+	rolled_back($name, $asker_tag, $other_tag);
+	if ($agreed->{ice}) {
+		# a check of the refused offer can still be on its way
+		hear($a, 0.05);
+		delete $a->{checks}{$_} for grep { $_ ne agreed_username($a) } keys %{$a->{checks}};
+		# ICE checks the path again; until then rtpengine takes no packets
+		talk(10, $a, $b);
+	}
+	secure_sound_right("$name, after the rollback", 0, $a, $b);
+	right_one_second_later($name, $a, $a, $b);
+	is_deeply([keys %{$a->{checks}}], [agreed_username($a)],
+		"$name: rtpengine asks with the agreed name") if $agreed->{ice};
+}
+
+for my $refused (['a=crypto too', sdes => 1], ['no rtcp-mux', no_mux => 1]) {
+	my ($what, @with) = @$refused;
+	my $name = "DTLS and RTCP: the refused offer has $what";
+	my ($a, $b) = dtls_call($name, { @tls_id });
+	my $rtcp_b = rtcp_socket($b);
+	ok(handshake($a), "$name: connected") or next;
+	talk(5, $a, $b);
+	reports_right("$name, before", $a, $b, $rtcp_b);
+	change_offer($name, 'refresh', other_attributes($a, @tls_id, @with), ft(), tt(), 2);
+	talk(5, $a, $b);
+	rolled_back($name, ft(), tt());
+	secure_sound_right("$name, after the rollback", 0, $a, $b);
+	reports_right("$name, after the rollback", $a, $b, $rtcp_b);
+}
+
+# Without rtcp-mux the phone has a second connection, for RTCP, with its own keys.
+for my $mux (0, 1) {
+	my $name = 'DTLS without rtcp-mux, the refused offer ' . ($mux ? 'has it' : 'is a refresh');
+	my ($a, $b) = dtls_call($name, { @tls_id, no_mux => 1 });
+	my $rtcp_b = rtcp_socket($b);
+	my $rtcp_a = { %$a, socket => rtcp_socket($a), port => $a->{port} + 1 };
+	ok(handshake($a), "$name: connected") or next;
+	ok(handshake($rtcp_a), "$name: connected for RTCP") or next;
+	talk(5, $a, $b);
+	reports_right("$name, before", $rtcp_a, $b, $rtcp_b);
+	$_->{records} = {} for $a, $rtcp_a;
+	change_offer($name, 'refresh', other_attributes($a, @tls_id, $mux ? () : (no_mux => 1)),
+		ft(), tt(), 2);
+	talk(5, $a, $b);
+	# with rtcp-mux the reports come to the other port while the offer is open
+	reports_right("$name, offer open", $rtcp_a, $b, $rtcp_b) unless $mux;
+	rolled_back($name, ft(), tt());
+	secure_sound_right("$name, after the rollback", 0, $a, $b);
+	reports_right("$name, after the rollback", $rtcp_a, $b, $rtcp_b);
+	right_one_second_later($name, $a, $a, $b);
+	hear($rtcp_a, 0.05);
+	no_records("$name, RTCP", $rtcp_a);
+}
+
+# translated, with sound that is compared by its level
+for my $change ('refresh', 'move') {
+	my $name = "DTLS, ICE and Opus, $change";
+	my $a = phone(undef, 96, 960, $opus_silence, 0x1111);
+	my $b = phone(undef, 0, 160, $tone_pcmu, 0x2222);
+	$a->{formats} = ['96 opus/48000/2'];
+	$a->{flags} = { %opus_to_pcmu };
+	dtls_call($name, { @tls_id, @ice }, $a, $b);
+	ok(handshake($a), "$name: connected") or next;
+	talk(5, $a, $b);
+	$a->{records} = {};
+	my ($to_a, $to_b) = talk(20, $a, $b);
+	sounds_like($to_a, 20, 96, undef, "$name, before: A");
+	my $level = sound_comes_back("$name, before", $to_a, $a, $b);
+	change_offer($name, $change, other_attributes($a, @tls_id, $change eq 'move' ? @new_ice : @ice),
+		ft(), tt(), 2);
+	talk(5, $a, $b);
+	rolled_back($name, ft(), tt());
+	talk(10, $a, $b);
+	($to_a, $to_b) = talk(20, $a, $b);
+	is(scalar(grep { $_->{refused} } @$to_a), 0, "$name: the phone accepts all packets");
+	sounds_like($to_a, 20, 96, undef, "$name: A");
+	sounds_like($to_b, 20, 0, undef, "$name: B");
+	my $level_after = sound_comes_back($name, $to_a, $a, $b);
+	ok(abs($level - $level_after) < 16, "$name: the level is as before")
+		or diag("$level before, $level_after after");
+	no_records($name, $a);
+}
+
+# --- a new DTLS connection after a rollback ---
+#
+# The refused offer has ended the old one.
+
+# Only the agreed certificate may open a new connection.
+sub certificate_checked {
+	my ($name, $foreign, $a, $b) = @_;
+	is(handshake($a, $foreign ? $foreign_cert : $dtls_cert), $foreign ? 0 : 1,
+		"$name: " . ($foreign ? 'refused' : 'connected again'));
+	return if $foreign;
+	hear($_, 0.05) for $a, $b;
+	secure_sound_right($name, 0, $a, $b);
+}
+
+for my $ended (
+	['fingerprint', { @tls_id }, { @tls_id, fingerprint => join(':', ('AA') x 32) }],
+	['role', { @tls_id }, { @tls_id, setup => 'active' }],
+	['ICE session', { @ice }, { @new_ice }],
+	['protocol', { @tls_id }],	# plain RTP
+) {
+	my ($what, $agreed, $refused) = @$ended;
+	for my $foreign (0, 1) {
+		my $name = "DTLS: refused offer with another $what, "
+			. ($foreign ? 'foreign' : 'agreed') . ' certificate';
+		my ($a, $b) = dtls_call($name, $agreed);
+		ok(handshake($a), "$name: connected") or next;
+		talk(5, $a, $b);
+		my $asker = $refused ? other_attributes($a, %$refused)
+			: { %$a, protocol => undef, attributes => ['rtcp-mux'] };
+		change_offer($name, 'refresh', $asker, ft(), tt(), 2);
+		rolled_back($name, ft(), tt());
+		talk(10, $a, $b) if $agreed->{ice};
+		hear($a, 0.1);
+		certificate_checked($name, $foreign, $a, $b);
+	}
+}
+
+# A phone may be connected for the refused offer already. That connection is closed.
+my $foreign_fingerprint = NGCP::Rtpclient::DTLS::cert_fingerprint($foreign_cert);
+for my $early (['certificate', $foreign_cert, fingerprint => $foreign_fingerprint],
+		['tls-id', $dtls_cert, tls_id => 'zyxwvutsrqponmlkjihgfedcba']) {
+	my ($what, $refused_cert, @with) = @$early;
+	for my $foreign (0, 1) {
+		my $name = "DTLS: connected for a refused offer with another $what, then "
+			. ($foreign ? 'foreign' : 'agreed') . ' certificate';
+		my ($a, $b) = dtls_call($name, { @tls_id });
+		ok(handshake($a), "$name: connected") or next;
+		talk(5, $a, $b);
+		change_offer($name, 'refresh', other_attributes($a, @tls_id, @with), ft(), tt(), 2);
+		hear($a, 0.05);
+		ok(handshake($a, $refused_cert), "$name: connected while the offer is open");
+		hear($a, 0.05);
+		$a->{records} = {};
+		rolled_back($name, ft(), tt());
+		hear($a, 0.2);
+		is($a->{records}{21}, 1, "$name: the rollback ends it");
+		certificate_checked($name, $foreign, $a, $b);
+	}
+}
+
+# --- the handshake completes while the offer is open ---
+{
+	my $name = 'DTLS: handshake while the offer is open';
+	my ($a, $b) = dtls_call($name, { @tls_id });
+	change_offer($name, 'refresh', $a, ft(), tt(), 2);
+	ok(handshake($a), "$name: connected");
+	talk(5, $a, $b);
+	$a->{records} = {};
+	rolled_back($name, ft(), tt());
+	secure_sound_right($name, 0, $a, $b);
+	right_one_second_later($name, $a, $a, $b);
+}
+
+# The phone with DTLS is called. It is offered SDES too, and RTCP comes to its RTP port.
+# When A asks to move, B gets another port, but B does not know that yet.
+for my $change ('refresh', 'move') {
+	my $name = "DTLS at B: handshake while the offer is open, $change by A";
+	my ($a, $b) = dtls_at_b($name);
+	my $rtcp_a = rtcp_socket($a);
+	change_offer($name, $change, $a, ft(), tt(), 2);
+	ok(handshake($b), "$name: connected");
+	talk(5, $a, $b);
+	$b->{records} = {};
+	if ($change eq 'refresh') {
+		secure_sound_right("$name, offer open", 0, $a, $b);
+		reports_right("$name, offer open", $b, $a, $rtcp_a);
+	}
+	rolled_back($name, ft(), tt());
+	secure_sound_right("$name, after the rollback", 0, $a, $b);
+	reports_right("$name, after the rollback", $b, $a, $rtcp_a);
+	right_one_second_later($name, $b, $a, $b);
+	next if $change ne 'refresh';
+
+	change_offer("$name, accepted", 'refresh', $a, ft(), tt(), 3);
+	rtpe_req('answer', "$name, accepted: answer", { 'from-tag' => ft(), 'to-tag' => tt(),
+		sdp => phone_sdp($b, $b->{rtp_port}, 2, 'sendrecv') });
+	reports_right("$name, accepted", $b, $a, $rtcp_a);
+}
+
+# --- connections at the ports of the refused offer ---
+#
+# A refused move of A gives B another port, as B has no ICE. That port stays open.
+for my $early (0, 1) {
+	my $name = 'DTLS at B, refused move by A' . ($early ? ', B connected at the new port' : '');
+	my ($a, $b) = dtls_at_b($name, SDES => 'off');
+	ok(handshake($b), "$name: connected") or next;
+	talk(5, $a, $b);
+	my $refused_port = media_port(change_offer($name, 'move', $a, ft(), tt(), 2));
+	isnt($refused_port, $b->{port}, "$name: the offer gives B another port");
+	ok(handshake({ %$b, port => $refused_port }), "$name: connected there") if $early;
+	talk(5, $a, $b);
+	$b->{records} = {};
+	rolled_back($name, ft(), tt());
+	hear($b, 0.2);
+	is_deeply($b->{records}, $early ? { 21 => 1 } : {},
+		"$name: an alert only for a connection at the new port");
+	$b->{records} = {};
+	secure_sound_right("$name, after the rollback", 0, $a, $b);
+	right_one_second_later($name, $b, $a, $b);
+	next if $early;
+
+	is(handshake({ %$b, socket => $b->{moved}, port => $refused_port }, $foreign_cert), 0,
+		"$name: nobody can connect at the port of the refused offer");
+	secure_sound_right("$name, after the try", 0, $a, $b);
+
+	$b->{port} = media_port(change_offer("$name, accepted", 'move', $a, ft(), tt(), 3));
+	$a->{port} = media_port(rtpe_req('answer', "$name, accepted: answer", {
+		'from-tag' => ft(), 'to-tag' => tt(),
+		sdp => phone_sdp($b, $b->{rtp_port}, 2, 'sendrecv'),
+	}));
+	$a->{socket} = $a->{moved};
+	ok(handshake($b), "$name, accepted: connected");
+	hear($_, 0.05) for $a, $b;
+	secure_sound_right("$name, accepted", 0, $a, $b);
+}
+
+# With rtcp-mux B has one connection. The refused offer opens a second one for RTCP.
+for my $early (0, 1) {
+	my $name = 'DTLS at B, the refused offer has no rtcp-mux'
+		. ($early ? ', B connected for RTCP' : '');
+	my ($a, $b) = dtls_at_b($name, SDES => 'off');
+	my $rtcp_a = rtcp_socket($a);
+	ok(handshake($b), "$name: connected") or next;
+	talk(5, $a, $b);
+	change_offer($name, 'refresh', { %$a, flags => { %{$a->{flags}}, 'rtcp-mux' => ['demux'] } },
+		ft(), tt(), 2);
+	ok(handshake({ %$b, port => $b->{port} + 1 }), "$name: connected there") if $early;
+	talk(5, $a, $b);
+	$b->{records} = {};
+	rolled_back($name, ft(), tt());
+	hear($b, 0.2);
+	is_deeply($b->{records}, $early ? { 21 => 1 } : {},
+		"$name: an alert only for the connection for RTCP");
+	is(handshake({ %$b, port => $b->{port} + 1 }), 0, "$name: nobody can connect at the RTCP port")
+		unless $early;
+	secure_sound_right("$name, after the rollback", 0, $a, $b);
+	reports_right("$name, after the rollback", $b, $a, $rtcp_a);
+}
+
+# --- the refused offer switches ICE ---
+#
+# rtpengine has one connection for ICE and one for each socket. A phone that connects for the
+# refused offer then has two. The one that is not agreed has to go, or the phone gets no
+# answer when it connects for a later offer.
+{
+	my $name = 'DTLS at B, the refused offer has ICE';
+	my ($a, $b) = dtls_at_b($name, SDES => 'off');
+	my $connects = sub {
+		my ($version) = @_;
+		my $offer = change_offer($name, 'refresh',
+			{ %$a, flags => { %{$a->{flags}}, ICE => 'force' } }, ft(), tt(), $version);
+		return handshake({ %$b, @new_ice,
+			remote_ice => [$offer->{sdp} =~ /^a=ice-(?:ufrag|pwd):(\S+)/mg] });
+	};
+	ok(handshake($b), "$name: connected");
+	talk(5, $a, $b);
+	ok($connects->(2), "$name: connected with ICE");
+	talk(5, $a, $b);
+	$b->{records} = {};
+	rolled_back($name, ft(), tt());
+	hear($b, 0.2);
+	is_deeply($b->{records}, { 21 => 1 }, "$name: an alert only for the connection with ICE");
+	$b->{records} = {};
+	secure_sound_right("$name, after the rollback", 0, $a, $b);
+	right_one_second_later($name, $b, $a, $b);
+	ok($connects->(3), "$name: connected when the same offer comes again");
+}
+{
+	my $name = 'DTLS, the refused offer has no ICE';
+	my ($a, $b) = dtls_call($name, { @tls_id, @ice });
+	my $refused = { %{other_attributes($a, @tls_id)}, ice => undef };
+	my $connects = sub {
+		my ($version) = @_;
+		change_offer($name, 'refresh', $refused, ft(), tt(), $version);
+		return handshake($refused);
+	};
+	ok(handshake($a), "$name: connected");
+	talk(5, $a, $b);
+	ok($connects->(2), "$name: connected without ICE");
+	hear($a, 0.05);
+	$a->{records} = {};
+	rolled_back($name, ft(), tt());
+	hear($a, 0.2);
+	is_deeply($a->{records}, { 21 => 1 }, "$name: an alert only for the connection without ICE");
+	$a->{records} = {};
+	# ICE checks the path again; until then rtpengine takes no packets
+	talk(10, $a, $b);
+	secure_sound_right("$name, after the rollback", 0, $a, $b);
+	right_one_second_later($name, $a, $a, $b);
+	ok($connects->(3), "$name: connected when the same offer comes again");
 }
 
 done_testing;

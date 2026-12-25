@@ -66,6 +66,7 @@ int dtls_connection_init(struct dtls_connection *, struct packet_stream *, int a
 int dtls(stream_fd *, const str *s, const endpoint_t *sin);
 void dtls_connection_cleanup(struct dtls_connection *);
 void dtls_shutdown(struct packet_stream *ps);
+void dtls_restore_keys(struct packet_stream *ps, struct dtls_connection *d);
 
 
 

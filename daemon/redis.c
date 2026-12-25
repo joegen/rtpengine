@@ -3274,13 +3274,35 @@ static const char *snapshot_sfd_iter(str *val, unsigned int idx, helper_arg arg)
 	return NULL;
 }
 
+/* The rule of __dtls_logic() by which an offer restarts DTLS, asked from the agreed
+ * description to the live one: has the rejected offer replaced the connection? */
+static bool snapshot_dtls_replaced(const struct call_media *m, const struct redis_hash *rh) {
+	struct dtls_fingerprint agreed = {0};
+	const struct dtls_fingerprint *live = &m->fingerprint;
+	str tls_id;
+
+	if (redis_decode_dtls_fingerprint(&agreed, rh))
+		return true;
+	if (agreed.hash_func != live->hash_func
+			|| memcmp(agreed.digest, live->digest, agreed.digest_len))
+		return true;
+	// a TLS ID that the agreed description does not have contradicts nothing
+	return !redis_hash_get_str(&tls_id, rh, "tls_id") && tls_id.len
+			&& str_cmp_str(&tls_id, &m->tls_id);
+}
+
+/* Ends a connection that is not part of the agreed state. An open one gets an alert. */
+static void snapshot_end_dtls(struct dtls_connection *d) {
+	if (d->connected)
+		SSL_shutdown(d->ssl);
+	dtls_connection_cleanup(d);
+}
+
 static void snapshot_apply_stream(call_t *c, struct packet_stream *ps,
 		const struct redis_hash *rh, parser_arg root)
 {
 	int64_t iv;
 	str s;
-
-	dtls_shutdown(ps);
 
 	int64_t sfd_id = -1;
 	redis_hash_get_int64_t(&sfd_id, rh, "sfd");
@@ -3303,12 +3325,30 @@ static void snapshot_apply_stream(call_t *c, struct packet_stream *ps,
 			stream_fd_inc(want_sfd);
 			t_queue_push_tail(&restored, want_sfd);
 		}
+		/* The sockets of the rejected offer stay open until the call ends. Nobody may
+		 * connect there any more. With BUNDLE the list can hold sockets of another stream. */
+		for (__auto_type l = ps->sfds.head; l; l = l->next) {
+			if (l->data->stream == ps && !t_queue_find(&restored, l->data))
+				snapshot_end_dtls(&l->data->dtls);
+		}
 		t_queue_clear_full(&ps->sfds, stream_fd_dec);
 		ps->sfds = restored;
 		ps->selected_sfd = want_sfd;
 	}
 	else if (!live_is_usable && want_sfd) {
 		ps->selected_sfd = want_sfd;
+	}
+
+	/* With ICE the stream has one connection, without ICE one per socket. When the rejected
+	 * offer has switched ICE, the peer can be connected on the other kind too. End that one;
+	 * __init_stream() makes it new. */
+	if (!MEDIA_ISSET(ps->media, ICE))
+		snapshot_end_dtls(&ps->ice_dtls);
+	else {
+		for (__auto_type l = ps->sfds.head; l; l = l->next) {
+			if (l->data->stream == ps)
+				snapshot_end_dtls(&l->data->dtls);
+		}
 	}
 
 	// a socket that is selected again can still have its old kernel entry
@@ -3481,6 +3521,12 @@ static void snapshot_apply_media(call_t *c, struct call_media *m,
 	int64_t iv;
 	str s;
 
+	// before the live description is overwritten
+	if (snapshot_dtls_replaced(m, rh)) {
+		IQUEUE_FOREACH(&m->streams, ps)
+			dtls_shutdown(ps);
+	}
+
 	if (redis_decode_media_fields(m, rh))
 		return;
 
@@ -3586,6 +3632,24 @@ static void snapshot_apply_monologues(struct call_monologue *ml, parser_arg root
 		t_ptr_array_set_size(ml->medias, keep);
 }
 
+/* What belongs to a live connection does not come from the snapshot: its keys, that they are
+ * used instead of SDES, and that its certificate was verified. Called when all streams of
+ * the media are restored, as the connection of the RTP stream can also have the RTCP keys. */
+static void snapshot_apply_dtls(struct packet_stream *ps) {
+	if (PS_ISSET(ps, FALLBACK_RTCP))
+		dtls_shutdown(ps); // rtcp-mux: it has no connection of its own
+
+	struct dtls_connection *d = dtls_ptr(ps->selected_sfd);
+	if (d && d->connected) {
+		dtls_restore_keys(ps, d);
+		MEDIA_CLEAR(ps->media, SDES);
+		return;
+	}
+	PS_CLEAR(ps, FINGERPRINT_VERIFIED);
+	X509_free(ps->dtls_cert);
+	ps->dtls_cert = NULL;
+}
+
 static void snapshot_apply_streams(call_t *c, struct call_monologue *ml, parser_arg root) {
 	for (unsigned int j = 0; j < ml->medias->len; j++) {
 		struct call_media *m = ml->medias->pdata[j];
@@ -3599,6 +3663,8 @@ static void snapshot_apply_streams(call_t *c, struct call_monologue *ml, parser_
 			redis_hash_destroy(&rh);
 			__init_stream(ps);
 		}
+		IQUEUE_FOREACH(&m->streams, ps)
+			snapshot_apply_dtls(ps);
 	}
 }
 

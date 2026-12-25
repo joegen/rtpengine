@@ -995,6 +995,18 @@ int dtls(stream_fd *sfd, const str *s, const endpoint_t *fsin) {
 	return dret;
 }
 
+/* Rollback only: a connection that stays gives its stream the SRTP keys again, with rtcp-mux
+ * also the RTCP stream. The same as in dtls() after a completed handshake.
+ * Call must be locked in W. */
+void dtls_restore_keys(struct packet_stream *ps, struct dtls_connection *d) {
+	dtls_setup_crypto(ps, d);
+
+	if (PS_ISSET(ps, RTP) && PS_ISSET(ps, RTCP) && ps->rtcp_sibling
+			&& MEDIA_ISSET(ps->media, RTCP_MUX)
+			&& ps->rtcp_sibling != ps)
+		dtls_setup_crypto(ps->rtcp_sibling, d);
+}
+
 /* call must be locked */
 void dtls_shutdown(struct packet_stream *ps) {
 	if (!ps)
