@@ -42,6 +42,9 @@ sub mux_input {
 	my ($self, $mux, $fh, $input) = @_;
 	my $peer = $mux->udp_peer($fh);
 	$dtls->input($fh, $input, $peer);
+	# what is not DTLS, for example a repeated ICE check, must not stay in the buffer:
+	# IO::Multiplex would add the next packet behind it
+	$$input = '';
 
 	for my $comp (@$dtls) {
 		$comp->{_connected} or return;
