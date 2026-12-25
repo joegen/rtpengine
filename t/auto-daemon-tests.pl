@@ -4,7 +4,7 @@ use strict;
 use warnings;
 use NGCP::Rtpengine::Test;
 use NGCP::Rtpclient::SRTP;
-use NGCP::Rtpengine::AutoTest;
+use NGCP::Rtpengine::AutoTest qw(:DEFAULT ice_answered);
 use Test::More;
 use Test2::Tools::Compare qw();
 use NGCP::Rtpclient::ICE;
@@ -159,6 +159,7 @@ rcv($sock_b, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtp
 ($packet, $tid) = NGCP::Rtpclient::ICE::stun_req(1, 65534, 2, 'q2758e93', $ufrag_a, $pwd_a, 1);
 snd($sock_bx, $port_bx, $packet);
 rcv($sock_bx, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtpengine/s);
+ice_answered($sock_a, $sock_ax, $sock_b, $sock_bx);
 
 # ICE completed, alternate port nominated
 
@@ -183,6 +184,7 @@ snd($sock_c, $port_a,  rtp(8, 3005, 5800, 0x1a04, "\x88" x 160));
 rcv($sock_b, $port_c, rtpm(8, 3005, 5800, 0x1a04, "\x88" x 160));
 
 Time::HiRes::usleep(3100000); # wait out delay
+rcv_no($_) for ($sock_a, $sock_ax, $sock_b, $sock_bx);
 
 # RTP ICE -> plain, still on primary port
 snd($sock_a, $port_c,  rtp(8, 1004, 3640, 0x1234, "\x99" x 160));
@@ -306,6 +308,7 @@ rcv($sock_b, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtp
 ($packet, $tid) = NGCP::Rtpclient::ICE::stun_req(1, 65534, 2, 'q2758e93', $ufrag_a, $pwd_a, 1);
 snd($sock_bx, $port_bx, $packet);
 rcv($sock_bx, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtpengine/s);
+ice_answered($sock_a, $sock_ax, $sock_b, $sock_bx);
 
 # ICE completed, alternate port nominated
 
@@ -330,6 +333,7 @@ snd($sock_c, $port_a,  rtp(8, 3005, 5800, 0x1a04, "\x88" x 160));
 rcv($sock_b, $port_c, rtpm(8, 3005, 5800, 0x1a04, "\x88" x 160));
 
 Time::HiRes::usleep(3100000); # wait out delay
+rcv_no($_) for ($sock_a, $sock_ax, $sock_b, $sock_bx);
 
 # RTP ICE -> plain, still on primary port
 snd($sock_a, $port_c,  rtp(8, 1004, 3640, 0x1234, "\x99" x 160));
@@ -453,6 +457,7 @@ rcv($sock_b, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtp
 ($packet, $tid) = NGCP::Rtpclient::ICE::stun_req(1, 65534, 2, 'q2758e93', $ufrag_a, $pwd_a, 1);
 snd($sock_bx, $port_bx, $packet);
 rcv($sock_bx, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtpengine/s);
+ice_answered($sock_a, $sock_ax, $sock_b, $sock_bx);
 
 # ICE completed, alternate port nominated
 
@@ -477,6 +482,7 @@ snd($sock_c, $port_a,  rtp(8, 3005, 5800, 0x1a04, "\x88" x 160));
 rcv($sock_b, $port_c, rtpm(8, 3005, 5800, 0x1a04, "\x88" x 160));
 
 Time::HiRes::usleep(3100000); # wait out delay
+rcv_no($_) for ($sock_a, $sock_ax, $sock_b, $sock_bx);
 
 # RTP ICE -> plain, still on primary port
 snd($sock_a, $port_c,  rtp(8, 1004, 3640, 0x1234, "\x99" x 160));
@@ -601,6 +607,7 @@ rcv($sock_b, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtp
 ($packet, $tid) = NGCP::Rtpclient::ICE::stun_req(1, 65534, 2, 'q2758e93', $ufrag_a, $pwd_a, 1);
 snd($sock_bx, $port_bx, $packet);
 rcv($sock_bx, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtpengine/s);
+ice_answered($sock_a, $sock_ax, $sock_b, $sock_bx);
 
 # ICE completed, alternate port nominated
 
@@ -1800,6 +1807,7 @@ rcv($sock_a, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtp
 ($packet, $tid) = NGCP::Rtpclient::ICE::stun_req(0, 65527, 1, 'sdyv', $ufrag_a, $pwd_a);
 snd($sock_b, $port_a, $packet);
 rcv($sock_b, -1, qr/^\x01\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtpengine/s);
+ice_answered($sock_a, $sock_b);
 
 # wait for nomination
 (undef, undef, $tid) = rcv($sock_b, -1, qr/^\x00\x01\x00.\x21\x12\xa4\x42(............)\x80\x22\x00.rtpengine.*\x00\x25\x00\x00\x00\x08\x00/s);

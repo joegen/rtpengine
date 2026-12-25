@@ -29,7 +29,7 @@ BEGIN {
 		srtp_dec escape rtpm rtpmre reverse_tags new_ft new_tt crlf sdp_split rtpe_req offer_answer
 		autotest_init subscribe_request subscribe_answer publish create create_answer
 		use_json rtpe_raw_req last_resp);
-	our @EXPORT_OK = qw(audio_sdp media_port hear types
+	our @EXPORT_OK = qw(ice_answered audio_sdp media_port hear types
 		srtp_context srtp_session srtp_encrypt srtp_decrypt sdes_key_of);
 };
 
@@ -281,13 +281,29 @@ sub rtp {
 	my $x = exts($exts);
 	return pack('CCnNN a* a*', 0x80 | ($x ? 0x90 : 0x00), $pt, $seq, $ts, $ssrc, $x, $payload);
 }
-# An ICE check without an answer is sent again with the same transaction ID, and the answer
-# can cross the next one. How often it comes says nothing, so a repeated one is no surprise.
+# rtpengine sends an ICE check again, bit for bit, until it has the answer. How often that
+# happens is chance, so rcv() reads over a repeat when it waits for something else.
+# After ice_answered() it does not.
 my %ice_checks;
 sub repeated_ice_check {
-	my ($sock, $packet) = @_;
-	my ($transaction) = $packet =~ /^\x00\x01..\x21\x12\xa4\x42(.{12})/s or return 0;
-	return $ice_checks{$sock->sockport() . $transaction}++;
+	my ($sock, $addr, $packet) = @_;
+	return 0 if $packet !~ /^\x00\x01..\x21\x12\xa4\x42/s;
+	return $ice_checks{$sock}{$addr . $packet}++;
+}
+# For sockets whose checks are answered, once rtpengine has replied to a later request on the
+# same ports, so it has the answers. The query waits until no check is being sent. So every
+# repeat that is allowed is in the socket now, and a later one is a fault.
+sub ice_answered {
+	my (@socks) = @_;
+	rtpe_req('query', 'ICE checks answered');
+	for my $sock (@socks) {
+		my ($packet, $addr);
+		while (defined($addr = $sock->recv($packet, 65535, MSG_DONTWAIT | MSG_PEEK))
+				&& repeated_ice_check($sock, $addr, $packet)) {
+			$sock->recv($packet, 65535, MSG_DONTWAIT);
+		}
+		delete $ice_checks{$sock};
+	}
 }
 sub rcv {
 	my ($sock, $port, $match, $cb, $cb_arg) = @_;
@@ -298,7 +314,7 @@ sub rcv {
 	my $addr;
 	do {
 		$addr = $sock->recv($p, 65535, 0) or die;
-	} while (repeated_ice_check($sock, $p) && $p !~ $match);
+	} while (repeated_ice_check($sock, $addr, $p) && $p !~ $match);
 	alarm(0);
 	my ($hdr_mark, $pt, $seq, $ts, $ssrc, $payload) = unpack('CCnNN a*', $p);
 	if ($payload) {
