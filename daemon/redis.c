@@ -2154,14 +2154,47 @@ static const struct ssrc_table_keys ssrc_table_keys_out = {
 	.payload_type = "out_payload_type",
 };
 
+/* An offer with a new address sets the counter back, and packets go on. The lower 16 bits
+ * of the live counter are those of the last packet: take the value nearest to the saved one
+ * that has them. */
+static unsigned int restored_ext_seq(unsigned int live, unsigned int saved) {
+	if (!live)
+		return saved; // no packet since then
+	return saved + (int16_t) (live - saved);
+}
+
+/* An SSRC that is already there keeps its place: the first one is the one in use, and the
+ * kernel pairs the lists by position. get_ssrc() moves what it finds to the front. */
+static struct ssrc_entry_call *restored_ssrc(uint32_t ssrc, struct ssrc_hash *ht) {
+	{
+		LOCK(&ht->lock);
+		for (GList *l = ht->nq.head; l; l = l->next) {
+			struct ssrc_entry_call *se = l->data;
+			if (se->h.ssrc == ssrc) {
+				ssrc_entry_hold(se);
+				return se;
+			}
+		}
+	}
+	return get_ssrc(ssrc, ht);
+}
+
 static void json_build_ssrc_entry(struct ssrc_hash *ht, parser_arg dict, uint32_t ssrc,
 		const struct ssrc_table_keys *k)
 {
-	struct ssrc_entry_call *se = get_ssrc(ssrc, ht);
+	struct ssrc_entry_call *se = restored_ssrc(ssrc, ht);
 	if (!se)
 		return;
-	atomic_set_na(&se->stats->ext_seq, parser_get_ll(dict, k->srtp_index));
-	atomic_set_na(&se->stats->rtcp_seq, parser_get_ll(dict, k->srtcp_index));
+	// after a takeover the live values are 0; at a rollback packets may have been counted
+	// since the record was made
+	unsigned int live = atomic_get_na(&se->stats->ext_seq);
+	unsigned int saved = parser_get_ll(dict, k->srtp_index);
+	if (live < saved)
+		atomic_set_na(&se->stats->ext_seq, restored_ext_seq(live, saved));
+	// never back: an SRTCP index must not be used twice
+	unsigned int saved_rtcp = parser_get_ll(dict, k->srtcp_index);
+	if (atomic_get_na(&se->stats->rtcp_seq) < saved_rtcp)
+		atomic_set_na(&se->stats->rtcp_seq, saved_rtcp);
 	payload_tracker_add(&se->tracker, parser_get_ll(dict, k->payload_type));
 	obj_put(&se->h);
 }
@@ -3484,6 +3517,8 @@ static void snapshot_apply_media(call_t *c, struct call_media *m,
 	snapshot_apply_media_codecs(m, root);
 
 	snapshot_apply_media_ice(m, rh, root);
+
+	json_build_ssrc(m, root);
 }
 
 static void snapshot_apply_monologue(struct call_monologue *ml, const struct redis_hash *rh) {

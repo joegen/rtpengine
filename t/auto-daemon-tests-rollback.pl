@@ -208,9 +208,7 @@ my $subscription_rollback = rollback();
 is($subscription_rollback->{'rolled-back'}, 1,
 	'subscription call rolls back rejected renegotiation');
 my $subscription_restored = rtpe_req('query', 'subscription restored state', {});
-# Do not compare the complete query: restoring the committed remote endpoint is
-# itself an endpoint change and therefore triggers call_stream_crypto_reset(),
-# which intentionally resets the SSRC's ext_seq along with the crypto context.
+# Do not compare the complete query: it also has times, which go on.
 for my $tag (keys %{$subscription_committed->{tags}}) {
 	is_deeply($subscription_restored->{tags}{$tag}{subscriptions},
 		$subscription_committed->{tags}{$tag}{subscriptions},
@@ -541,6 +539,14 @@ sub audio_sdp {
 		. join('', map { "a=$_\r\n" } @attributes, $direction);
 }
 
+sub phone_sdp {
+	my ($phone, $port, $version, $direction) = @_;
+	my $sdp = audio_sdp($phone->{address}, $port, $version, $direction, $phone->{formats},
+		@{$phone->{attributes} // []});
+	$sdp =~ s{RTP/AVP}{$phone->{protocol}} if $phone->{protocol};
+	return $sdp;
+}
+
 sub rolled_back {
 	my ($name, $from_tag, $to_tag) = @_;
 	is(rtpe_req('rollback', "$name: rollback", {
@@ -569,21 +575,23 @@ sub speak {
 	snd($phone->{socket}, $phone->{port}, $packet);
 }
 
-my $srtp_suite = $NGCP::Rtpclient::SRTP::crypto_suites{AES_CM_128_HMAC_SHA1_80};
-
+my $srtp_suite = 'AES_CM_128_HMAC_SHA1_80';
 my $sdes_key = encode_base64('1234567890' x 3, '');
 
 sub sdes_key_of {
-	my ($sdp) = @_;
-	my ($key) = $sdp =~ /^a=crypto:\d+ AES_CM_128_HMAC_SHA1_80 inline:([^|\s]+)/m;
+	my ($sdp, $suite) = @_;
+	$suite //= $srtp_suite;
+	my ($key) = $sdp =~ /^a=crypto:\d+ $suite inline:([^|\s]+)/m;
 	return $key;
 }
 
 sub srtp_context {
-	my ($key) = @_;
-	my %context;
-	@context{qw(key auth salt)} = NGCP::Rtpclient::SRTP::gen_rtp_session_keys(
-		NGCP::Rtpclient::SRTP::decode_inline_base64($key, $srtp_suite));
+	my ($key, $suite) = @_;
+	my %context = (suite => $NGCP::Rtpclient::SRTP::crypto_suites{$suite // $srtp_suite});
+	my @master = NGCP::Rtpclient::SRTP::decode_inline_base64($key, $context{suite});
+	@context{qw(key auth salt)} = NGCP::Rtpclient::SRTP::gen_rtp_session_keys(@master);
+	@context{qw(rtcp_key rtcp_auth rtcp_salt)}
+		= NGCP::Rtpclient::SRTP::gen_rtcp_session_keys(@master);
 	return \%context;
 }
 
@@ -595,7 +603,7 @@ sub srtp_rollover {
 
 sub srtp_encrypt {
 	my ($context, $index, $packet) = @_;
-	my ($encrypted) = NGCP::Rtpclient::SRTP::encrypt_rtp($srtp_suite,
+	my ($encrypted) = NGCP::Rtpclient::SRTP::encrypt_rtp($context->{suite},
 		@$context{qw(key salt auth)}, srtp_rollover($index), '', 0, 0, 0, $packet);
 	return $encrypted;
 }
@@ -610,12 +618,27 @@ sub srtp_decrypt {
 	my $index = ($highest & ~0xffff) | $seq;
 	$index += 0x10000 if $index < $highest - 0x8000;
 	$index -= 0x10000 if $index > $highest + 0x8000 && $index >= 0x10000;
-	my ($plain, undef, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtp($srtp_suite,
+	my ($plain, undef, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtp($context->{suite},
 		@$context{qw(key salt auth)}, srtp_rollover($index), $packet);
 	return if $tag ne substr($hmac, 0, length($tag));
 	return if $index <= $highest - 64 || $context->{seen}{$index}++;
 	$context->{highest} = $index if !defined($context->{highest}) || $index > $highest;
 	return $plain;
+}
+
+sub srtcp_encrypt {
+	my ($context, $index, $packet) = @_;
+	my ($encrypted) = NGCP::Rtpclient::SRTP::encrypt_rtcp($context->{suite},
+		@$context{qw(rtcp_key rtcp_salt rtcp_auth)}, $index, '', 0, 0, $packet);
+	return $encrypted;
+}
+
+# the index of a packet, if its tag fits
+sub srtcp_index {
+	my ($context, $packet) = @_;
+	my (undef, $index, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtcp($context->{suite},
+		@$context{qw(rtcp_key rtcp_salt rtcp_auth)}, $packet);
+	return $tag eq substr($hmac, 0, length($tag)) ? $index : ();
 }
 
 sub hear {
@@ -772,18 +795,20 @@ sub agreed_call {
 	($a->{socket}, $b->{socket}, $a->{moved}, $b->{moved}) = new_call(
 		[$a->{address}, $audio_port], [$b->{address}, $audio_port + 2],
 		[$a->{address}, $audio_port + 4], [$b->{address}, $audio_port + 6]);
-	$b->{port} = media_port(rtpe_req('offer', "$name: offer", {
+	my $offer = rtpe_req('offer', "$name: offer", {
 		'from-tag' => ft(), flags => ['track-state'], %{$a->{flags}},
-		sdp => audio_sdp($a->{address}, $a->{rtp_port}, 1, 'sendrecv', $a->{formats},
-			@{$a->{attributes} // []}),
-	}));
+		sdp => phone_sdp($a, $a->{rtp_port}, 1, 'sendrecv'),
+	});
 	my $answer = rtpe_req('answer', "$name: answer", {
 		'from-tag' => ft(), 'to-tag' => tt(),
-		sdp => audio_sdp($b->{address}, $b->{rtp_port}, 1, 'sendrecv', $b->{formats}),
+		sdp => phone_sdp($b, $b->{rtp_port}, 1, 'sendrecv'),
 	});
-	$a->{port} = media_port($answer);
-	my $key = sdes_key_of($answer->{sdp});
-	$a->{hears_with} = srtp_context($key) if $key;
+	for ([$a, $answer], [$b, $offer]) {
+		my ($phone, $response) = @$_;
+		$phone->{port} = media_port($response);
+		my $key = sdes_key_of($response->{sdp}, $phone->{suite});
+		$phone->{hears_with} = srtp_context($key, $phone->{suite}) if $key;
+	}
 	return ($a, $b);
 }
 
@@ -797,11 +822,26 @@ sub transcoded_call {
 	return agreed_call($name, $a, $b);
 }
 
-sub both_sound_right {
-	my ($name, $a, $b) = @_;
+# the voice of the other side in the own format: translated (PCMU at A, PCMA at B) or not
+# (PCMU); with SRTP the phone also has to accept every packet
+sub secure_sound_right {
+	my ($name, $transcoded, $a, $b) = @_;
 	my ($to_a, $to_b) = talk(20, $a, $b);
-	sounds_like($to_a, 20, 0, $voice_b_pcmu, "$name: A");
-	sounds_like($to_b, 20, 8, $voice_a_pcma, "$name: B");
+	is(scalar(grep { $_->{refused} } @$to_a, @$to_b), 0, "$name: the phone accepts all packets");
+	sounds_like($to_a, 20, 0, $transcoded ? $voice_b_pcmu : $voice_b, "$name: A");
+	sounds_like($to_b, 20, $transcoded ? 8 : 0, $transcoded ? $voice_a_pcma : $voice_a,
+		"$name: B");
+}
+
+sub both_sound_right {
+	my ($name, @phones) = @_;
+	secure_sound_right($name, 1, @phones);
+}
+
+# the phone that asks and the other one, then their tags
+sub asker {
+	my ($asked_by, $a, $b) = @_;
+	return $asked_by eq 'A' ? ($a, $b, ft(), tt()) : ($b, $a, tt(), ft());
 }
 
 # a refused change that is asked by one side, and the same one accepted
@@ -811,9 +851,7 @@ sub change_offer {
 	return rtpe_req('offer', "$name: offer", {
 		'from-tag' => $asker_tag, 'to-tag' => $other_tag, flags => ['track-state'],
 		%{$asker->{flags}},
-		sdp => audio_sdp($asker->{address}, $port, $version,
-			$change eq 'hold' ? 'sendonly' : 'sendrecv', $asker->{formats},
-			@{$asker->{attributes} // []}),
+		sdp => phone_sdp($asker, $port, $version, $change eq 'hold' ? 'sendonly' : 'sendrecv'),
 	});
 }
 
@@ -822,8 +860,7 @@ for my $asked_by ('A', 'B') {
 		my $name = "transcoded, $change by $asked_by";
 		my ($a, $b) = transcoded_call($name);
 		both_sound_right("$name, before", $a, $b);
-		my ($asker, $other) = $asked_by eq 'A' ? ($a, $b) : ($b, $a);
-		my ($asker_tag, $other_tag) = $asked_by eq 'A' ? (ft(), tt()) : (tt(), ft());
+		my ($asker, $other, $asker_tag, $other_tag) = asker($asked_by, $a, $b);
 
 		change_offer("$name, refused", $change, $asker, $asker_tag, $other_tag, 2);
 		rolled_back($name, $asker_tag, $other_tag);
@@ -996,8 +1033,7 @@ for my $asked_by ('A', 'B') {
 	for my $change ('refresh', 'hold', 'move') {
 		my $name = "Opus and PCMU, $change by $asked_by";
 		my ($a, $b) = opus_call($name, \@OPUS, \@PCMU_EVENTS);
-		my ($asker, $asker_tag, $other_tag)
-			= $asked_by eq 'A' ? ($a, ft(), tt()) : ($b, tt(), ft());
+		my ($asker, $other, $asker_tag, $other_tag) = asker($asked_by, $a, $b);
 		talk(20, $a, $b);
 		skip_a_minute($a, $b);
 		talk(5, $a, $b);
@@ -1022,7 +1058,7 @@ for my $asked_by ('A', 'B') {
 	for my $srtp (0, 1) {
 		my $name = 'refused offer adds PCMU, long packets' . ($srtp ? ', SDES' : '');
 		my @attributes = ('ptime:20',
-			$srtp ? "crypto:1 AES_CM_128_HMAC_SHA1_80 inline:$sdes_key" : ());
+			$srtp ? "crypto:1 $srtp_suite inline:$sdes_key" : ());
 		local $opus_to_pcmu{'transport-protocol'} = 'RTP/AVP' if $srtp;
 		local $opus_to_pcmu{SDES} = ['off'] if $srtp;
 		my ($a, $b) = opus_call($name, ['96 opus/48000/2'], \@PCMU, @attributes);
@@ -1215,10 +1251,9 @@ for my $chosen (
 # be encrypted again, not only named as before.
 sub osrtp_sdp {
 	my ($phone, $port, $version, $protocol, $crypto) = @_;
-	my $sdp = audio_sdp($phone->{address}, $port, $version, 'sendrecv', $phone->{formats},
-		$crypto ? "crypto:1 AES_CM_128_HMAC_SHA1_80 inline:$sdes_key" : ());
-	$sdp =~ s{RTP/AVP}{$protocol};
-	return $sdp;
+	return phone_sdp({ %$phone, protocol => $protocol,
+		attributes => $crypto ? ["crypto:1 $srtp_suite inline:$sdes_key"] : [] },
+		$port, $version, 'sendrecv');
 }
 
 # [name, side with SRTP (undef: nobody), protocol, transcoded, changes]
@@ -1262,12 +1297,7 @@ for my $osrtp (
 		}
 		my $check = sub {
 			my ($when) = @_;
-			my ($to_a, $to_b) = talk(20, @phone{'A', 'B'});
-			is(scalar(grep { $_->{refused} } @$to_a, @$to_b), 0,
-				"$name, $when: the phone accepts all packets");
-			sounds_like($to_a, 20, 0, $transcoded ? $voice_b_pcmu : $voice_b, "$name, $when: A");
-			sounds_like($to_b, 20, $type_b, $transcoded ? $voice_a_pcma : $voice_a,
-				"$name, $when: B");
+			secure_sound_right("$name, $when", $transcoded, @phone{'A', 'B'});
 		};
 		$check->('before');
 
@@ -1300,6 +1330,159 @@ for my $osrtp (
 		$phone{B}{port} = media_port($accepted);
 		$check->('after the refresh by B');
 	}
+}
+
+# --- the packet counters of SDES ---
+#
+# The rollover count is not in the packet. An offer with a new address sets it back,
+# a rollback has to bring it back. The two sides have different suites: with the same
+# one rtpengine gives the key of one side to the other and decrypts nothing.
+my %sdes_side = (
+	A => ['AES_CM_128_HMAC_SHA1_80', $sdes_key, encode_base64('abcdefghij' x 3, '')],
+	B => ['AES_CM_128_HMAC_SHA1_32', encode_base64('0987654321' x 3, ''),
+		encode_base64('jihgfedcba' x 3, '')],
+);
+
+sub sdes_call {
+	my ($name, $transcoded, $seq) = @_;
+	my %phone = (A => phone(undef, 0, 160, $voice_a, 0x1111),
+		B => phone(undef, $transcoded ? 8 : 0, 160, $voice_b, 0x2222));
+	$phone{A}{formats} = \@PCMU;
+	$phone{B}{formats} = $transcoded ? \@PCMA : \@PCMU;
+	for my $side ('A', 'B') {
+		my ($suite, $key) = @{$sdes_side{$side}};
+		my $other_suite = $sdes_side{$side eq 'A' ? 'B' : 'A'}[0];
+		@{$phone{$side}}{qw(protocol suite attributes seq)}
+			= ('RTP/SAVP', $suite, ["crypto:1 $suite inline:$key"], $seq);
+		$phone{$side}{sends_with} = srtp_context($key, $suite);
+		$phone{$side}{flags} = { DTLS => 'off', SDES => ["only-$other_suite"],
+			$transcoded ? $side eq 'A' ? %to_pcma : %to_pcmu : () };
+	}
+	return agreed_call($name, @phone{'A', 'B'});
+}
+
+# Single packets with gaps, so that the count rolls over quickly; every gap is small
+# enough for the estimate of RFC 3711.
+sub go_on_to {
+	my ($seq, @phones) = @_;
+	while ($phones[0]{seq} < $seq) {
+		for my $phone (@phones) {
+			my $next = $phone->{seq} + 21844;
+			$phone->{seq} = ($next < $seq ? $next : $seq) - 1;
+		}
+		talk(1, @phones);
+	}
+}
+
+# The counters themselves, before the next packet: its estimate would repair a value that
+# is only near the right one. The count toward the other phone may be behind.
+sub counters_right {
+	my ($name, $asker, $other, $asker_tag, $other_tag) = @_;
+	my $tags = rtpe_req('query', "$name: query", {})->{tags};
+	for my $counter (['from the phone that asked', $asker_tag, 'ingress SSRCs', $asker],
+			['toward the phone that asked', $asker_tag, 'egress SSRCs', $other],
+			['from the other phone', $other_tag, 'ingress SSRCs', $other]) {
+		my ($which, $tag, $list, $phone) = @$counter;
+		my ($entry) = grep { $_->{SSRC} == $phone->{ssrc} } @{$tags->{$tag}{medias}[0]{$list}};
+		is($entry->{'last RTP seq'}, $phone->{seq}, "$name: the count $which");
+	}
+}
+
+# [name, change, new key, rollovers before the offer, packets while it is open, lower
+# 16 bits of the last sequence number before it, numbers that pass while it is open]
+for my $counters (
+	['move, 1 rollover before', 'move', 0, 1, 5],
+	['move, 2 rollovers before', 'move', 0, 2, 5],
+	['move with a new key, 1 rollover before', 'move', 1, 1, 5],
+	['move with a new key, 2 rollovers before', 'move', 1, 2, 5],
+	['refresh with a new key, 1 rollover before', 'refresh', 1, 1, 5],
+	['refresh with a new key, 2 rollovers before', 'refresh', 1, 2, 5],
+	['move without packets', 'move', 0, 1, 0],
+	['move with a rollover while the offer is open', 'move', 0, 1, 5, 0xfffd],
+	['move, then sequence number 0', 'move', 0, 1, 5, 0xffff],
+	['move, sequence number 0 after the rollback', 'move', 0, 1, 0, 0xffff],
+	['refresh, 40000 numbers while the offer is open', 'refresh', 0, 1, 5, undef, 40000],
+) {
+	my ($case, $change, $new_key, $rollovers, $packets, $last, $further) = @$counters;
+	for my $asked_by ('A', 'B') {
+		my $name = "SDES counters: $case, by $asked_by";
+		my ($a, $b) = sdes_call($name, 0, 65500);
+		talk(10, $a, $b);
+		go_on_to($rollovers * 0x10000 + 100, $a, $b);
+		secure_sound_right("$name, before", 0, $a, $b);
+		go_on_to($rollovers * 0x10000 + $last, $a, $b) if $last;
+		my ($asker, $other, $asker_tag, $other_tag) = asker($asked_by, $a, $b);
+		my $offers = $new_key ? { %$asker,
+			attributes => ["crypto:1 $asker->{suite} inline:$sdes_side{$asked_by}[2]"] } : $asker;
+		change_offer($name, $change, $offers, $asker_tag, $other_tag, 2);
+		go_on_to($a->{seq} + $further, $a, $b) if $further;
+		talk($packets, $a, $b);
+		rolled_back($name, $asker_tag, $other_tag);
+		counters_right($name, $asker, $other, $asker_tag, $other_tag);
+		secure_sound_right("$name, after the rollback", 0, $a, $b);
+	}
+}
+
+# A translated stream has its own number, which a gap does not move. So the rollover
+# comes by sending on.
+for my $asked_by ('A', 'B') {
+	my $name = "SDES counters: transcoded, move by $asked_by";
+	my ($a, $b) = sdes_call($name, 1, 65510);
+	talk(40, $a, $b);
+	secure_sound_right("$name, before", 1, $a, $b);
+	my ($asker, $other, $asker_tag, $other_tag) = asker($asked_by, $a, $b);
+	change_offer($name, 'move', $asker, $asker_tag, $other_tag, 2);
+	talk(5, $a, $b);
+	rolled_back($name, $asker_tag, $other_tag);
+	secure_sound_right("$name, after the rollback", 1, $a, $b);
+}
+
+# The index of SRTCP is in the packet. rtpengine must never use one twice.
+for my $change ('refresh', 'move') {
+	my $name = "SRTCP index, $change";
+	my ($a, $b) = sdes_call($name, 0, 1000);
+	my ($rtcp_a, $rtcp_b) = map {
+		IO::Socket::IP->new(Type => &SOCK_DGRAM, Proto => 'udp',
+			LocalHost => $_->{address}, LocalPort => $_->{rtp_port} + 1) or die;
+	} $a, $b;
+	my $sent = 0;
+	my @index;
+	my $reports = sub {
+		my ($count) = @_;
+		for (1 .. $count) {
+			my $report = pack('CCnNNNNNN', 0x80, 200, 6, $b->{ssrc}, 0, 0, $b->{ts}, $b->{seq}, 0);
+			snd($rtcp_b, $b->{port} + 1, srtcp_encrypt($b->{sends_with}, $sent++, $report));
+			IO::Select->new($rtcp_a)->can_read(0.3) or next;
+			$rtcp_a->recv(my $received, 65535, MSG_DONTWAIT);
+			push @index, srtcp_index($a->{hears_with}, $received);
+		}
+	};
+	talk(5, $a, $b);
+	$reports->(3);
+	change_offer($name, $change, $b, tt(), ft(), 2);
+	$reports->(3);
+	rolled_back($name, tt(), ft());
+	$reports->(3);
+	is_deeply(\@index, [0 .. 8], "$name: it goes on by one with each report");
+	$_->close() for $rtcp_a, $rtcp_b;
+}
+
+# A phone can have had two streams. The first one in the list is the one in use.
+{
+	my $name = 'two streams of one phone';
+	my ($a, $b) = sdes_call($name, 0, 1000);
+	my $streams = sub {
+		my $tags = rtpe_req('query', "$name: query", {})->{tags};
+		return [map { $_->{SSRC} } @{$tags->{ft()}{medias}[0]{'ingress SSRCs'}},
+			@{$tags->{tt()}{medias}[0]{'egress SSRCs'}}];
+	};
+	talk(3, $a, $b);
+	$a->{ssrc} = 0x1112;
+	talk(3, $a, $b);
+	is_deeply($streams->(), [(0x1112, 0x1111) x 2], "$name, before: the new one is first");
+	change_offer($name, 'refresh', $a, ft(), tt(), 2);
+	rolled_back($name, ft(), tt());
+	is_deeply($streams->(), [(0x1112, 0x1111) x 2], "$name, after the rollback: the same order");
 }
 
 done_testing;
