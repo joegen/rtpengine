@@ -1949,9 +1949,19 @@ undone with it.
 Rollback restores addresses and ports, codecs and payload mappings, transport
 profile, media direction, and SDES configuration including keys. ICE
 credentials are restored and connectivity checks reconstruct candidate-pair
-and nomination state. DTLS fingerprint, TLS ID, and setup/role configuration
-are restored, but the live OpenSSL association is not serializable and must
-perform a new handshake.
+and nomination state. The SRTP packet counters are restored, and packets sent
+or received since the offer are taken into account.
+
+DTLS fingerprint, TLS ID, and setup/role configuration are restored. An
+existing DTLS connection stays in use if the rejected offer has not replaced
+it. An offer replaces it with a new fingerprint, a new TLS ID, another role, an
+ICE restart without a TLS ID, or by removing DTLS. The old connection has then
+been closed already when the offer arrived, and a new handshake is necessary.
+
+Music on hold which the rejected offer has started is stopped, and music which
+it has stopped is started again from the beginning. Media started with a
+`play media` message is not changed, but if music on hold of the rejected offer
+has replaced it, then it does not come back.
 
 State the rejected offer introduced is removed as well as overwritten. An offer
 that upgraded a media to DTLS-SRTP, for example, leaves behind no TLS ID,
