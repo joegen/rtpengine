@@ -143,6 +143,9 @@ const char *call_play_media_for_ml(struct call_monologue *ml, unsigned int mp_id
 long long call_stop_media_for_ml(struct call_monologue *ml, unsigned int mp_idx);
 const char *call_check_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
 	sdp_ng_flags *flags);
+bool call_ml_moh_plays(const struct call_monologue *ml);
+void call_ml_stop_refused_moh(struct call_monologue *ml);
+void call_ml_restart_moh(struct call_monologue *ml, struct call_monologue *other);
 
 void media_player_init(void);
 void media_player_free(void);

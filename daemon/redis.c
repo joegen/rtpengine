@@ -33,6 +33,7 @@
 #include "main.h"
 #include "codec.h"
 #include "audio_player.h"
+#include "media_player.h"
 #include "sdp.h"
 
 typedef union {
@@ -3555,8 +3556,12 @@ static void snapshot_apply_media(call_t *c, struct call_media *m,
 			|| !(m->logical_intf = get_logical_interface(&s, m->desired_family, 0)))
 		m->logical_intf = get_logical_interface(NULL, m->desired_family, 0);
 
-	if (!redis_hash_get_int64_t(&iv, rh, "media_flags"))
-		atomic64_set_na(&m->media_flags, (uint64_t) iv);
+	if (!redis_hash_get_int64_t(&iv, rh, "media_flags")) {
+		// this block comes and goes with a player, so it is not taken from the snapshot
+		uint64_t blocked = atomic64_get_na(&m->media_flags) & MEDIA_FLAG_BLOCK_EGRESS;
+		atomic64_set_na(&m->media_flags,
+				((uint64_t) iv & ~MEDIA_FLAG_BLOCK_EGRESS) | blocked);
+	}
 
 	snapshot_apply_media_crypto(m, rh);
 
@@ -3738,6 +3743,12 @@ bool redis_snapshot_apply(call_t *c, struct call_monologue *a, struct call_monol
 			__monologue_unconfirm(mls[i], "rollback");
 	}
 
+	// before the restore, as this changes handlers and sinks
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
+		if (live[i] && !mls[i]->checkpoint->moh)
+			call_ml_stop_refused_moh(mls[i]);
+	}
+
 	// order matters: monologues need the medias, the codec handlers need the codec
 	// lists and flags of both sides, subscriptions need the monologues and the
 	// handlers, and initialising the streams needs all of them
@@ -3764,6 +3775,12 @@ bool redis_snapshot_apply(call_t *c, struct call_monologue *a, struct call_monol
 			continue;
 		redis_parser = parsed[i].parser;
 		snapshot_apply_streams(c, mls[i], root[i]);
+	}
+
+	// last, as a player sends its first packet at once
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
+		if (live[i] && mls[i]->checkpoint->moh)
+			call_ml_restart_moh(mls[i], mls[1 - i]);
 	}
 
 	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {

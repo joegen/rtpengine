@@ -3,7 +3,8 @@
 use strict;
 use warnings;
 use NGCP::Rtpengine::Test;
-use NGCP::Rtpengine::AutoTest qw(:DEFAULT media_port);
+use NGCP::Rtpengine::AutoTest qw(:DEFAULT media_port
+	srtp_context srtp_session srtp_encrypt srtp_decrypt sdes_key_of);
 use NGCP::Rtpclient::ICE;
 use NGCP::Rtpclient::DTLS;
 use NGCP::Rtpclient::SRTP;
@@ -580,59 +581,6 @@ sub speak {
 
 my $srtp_suite = 'AES_CM_128_HMAC_SHA1_80';
 my $sdes_key = encode_base64('1234567890' x 3, '');
-
-sub sdes_key_of {
-	my ($sdp, $suite) = @_;
-	$suite //= $srtp_suite;
-	my ($key) = $sdp =~ /^a=crypto:\d+ $suite inline:([^|\s]+)/m;
-	return $key;
-}
-
-sub srtp_context {
-	my ($key, $suite) = @_;
-	$suite = $NGCP::Rtpclient::SRTP::crypto_suites{$suite // $srtp_suite};
-	return srtp_session($suite, NGCP::Rtpclient::SRTP::decode_inline_base64($key, $suite));
-}
-
-sub srtp_session {
-	my ($suite, @master) = @_;
-	my %context = (suite => $suite);
-	@context{qw(key auth salt)} = NGCP::Rtpclient::SRTP::gen_rtp_session_keys(@master);
-	@context{qw(rtcp_key rtcp_auth rtcp_salt)}
-		= NGCP::Rtpclient::SRTP::gen_rtcp_session_keys(@master);
-	return \%context;
-}
-
-# the module counts the rollover up by itself when it sees sequence number 0
-sub srtp_rollover {
-	my ($index) = @_;
-	return ($index >> 16) - (($index & 0xffff) ? 0 : 1);
-}
-
-sub srtp_encrypt {
-	my ($context, $index, $packet) = @_;
-	my ($encrypted) = NGCP::Rtpclient::SRTP::encrypt_rtp($context->{suite},
-		@$context{qw(key salt auth)}, srtp_rollover($index), '', 0, 0, 0, $packet);
-	return $encrypted;
-}
-
-# Takes a packet as a phone does (RFC 3711 3.3.1 and 3.3.2): the rollover count
-# is estimated from the highest index so far, the tag has to fit, and a packet
-# that is older than the replay window or was seen before is refused.
-sub srtp_decrypt {
-	my ($context, $packet) = @_;
-	my $seq = unpack('x2 n', $packet);
-	my $highest = $context->{highest} // $seq;
-	my $index = ($highest & ~0xffff) | $seq;
-	$index += 0x10000 if $index < $highest - 0x8000;
-	$index -= 0x10000 if $index > $highest + 0x8000 && $index >= 0x10000;
-	my ($plain, undef, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtp($context->{suite},
-		@$context{qw(key salt auth)}, srtp_rollover($index), $packet);
-	return if $tag ne substr($hmac, 0, length($tag));
-	return if $index <= $highest - 64 || $context->{seen}{$index}++;
-	$context->{highest} = $index if !defined($context->{highest}) || $index > $highest;
-	return $plain;
-}
 
 sub sender_report {
 	my ($phone) = @_;

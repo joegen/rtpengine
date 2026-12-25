@@ -993,6 +993,7 @@ void __media_unconfirm(struct call_media *media, const char *);
 struct call_checkpoint {
 	bool pending;
 	str snapshot;
+	bool moh; // hold music was playing to this monologue
 };
 
 void call_checkpoint_offer(call_t *, struct call_monologue *, struct call_monologue *, bool);

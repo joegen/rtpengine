@@ -4,10 +4,15 @@ use strict;
 use warnings;
 use NGCP::Rtpengine::Test;
 use NGCP::Rtpclient::SRTP;
-use NGCP::Rtpengine::AutoTest;
+use NGCP::Rtpengine::AutoTest qw(:DEFAULT media_port srtp_context srtp_encrypt srtp_decrypt
+	sdes_key_of);
 use Test::More;
 use NGCP::Rtpclient::ICE;
 use POSIX;
+use File::Temp;
+use IO::Select;
+use MIME::Base64;
+use Time::HiRes;
 
 $ENV{RTPENGINE_EXTENDED_TESTS} or exit(); # timing sensitive tests
 
@@ -1119,6 +1124,290 @@ SDP
 rcv_maybe($sock_b);
 rcv_maybe($sock_b);
 rcv_no($sock_b);
+
+# --- music on hold and a rollback ---
+#
+# A puts the call on hold and B hears the music. The voice of a phone has the same byte in
+# the whole packet, the music has not.
+my $moh_port = 34000;
+my $moh_call_before;
+
+sub moh_call {
+	my ($name, %with) = @_;
+	rtpe_req('delete', "$name: call before", { 'call-id' => $moh_call_before, 'delete-delay' => 0 })
+		if $moh_call_before;
+	$moh_port += 10;
+	my %call = (name => $name, port => $moh_port, version => 1, seq => $with{seq} // 1000,
+		format => $with{format} // '8 PCMA/8000', key => $with{key},
+		offer => $with{offer} // {});
+	@call{qw(a b moved)} = new_call(['198.51.100.1', $moh_port], ['198.51.100.3', $moh_port + 2],
+		['198.51.100.1', $moh_port + 4]);
+	$moh_call_before = cid();
+	my $offer = moh_offer(\%call, 'sendrecv', moh => $with{moh_a} // { blob => $wav_file });
+	$call{to_b} = media_port($offer);
+	$call{hears_with} = sdes_key_of($offer->{sdp}) if $call{key};
+	$call{to_a} = media_port(moh_answer(\%call, 'sendrecv', $with{moh_b} ? (moh => $with{moh_b}) : ()));
+	return \%call;
+}
+
+sub moh_sdp {
+	my ($address, $port, $version, $format, $direction, $key) = @_;
+	my ($type) = $format =~ /^(\d+)/;
+	return "v=0\r\no=- 1 $version IN IP4 $address\r\ns=tester\r\nc=IN IP4 $address\r\nt=0 0\r\n"
+		. "m=audio $port RTP/" . ($key ? 'SAVP' : 'AVP') . " $type\r\na=rtpmap:$format\r\n"
+		. ($key ? "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:$key\r\n" : '')
+		. "a=$direction\r\n";
+}
+
+# from A, always tracked
+sub moh_offer {
+	my ($call, $direction, %with) = @_;
+	my $moved = delete($with{moved});
+	return rtpe_req('offer', "$call->{name}: offer $direction", {
+		'from-tag' => ft(), $call->{version} > 1 ? ('to-tag' => tt()) : (),
+		flags => ['track-state'], ICE => 'remove', DTLS => 'off', %{$call->{offer}}, %with,
+		sdp => moh_sdp('198.51.100.1', $call->{port} + ($moved ? 4 : 0), $call->{version}++,
+			'8 PCMA/8000', $direction),
+	});
+}
+
+sub moh_answer {
+	my ($call, $direction, %with) = @_;
+	return rtpe_req('answer', "$call->{name}: answer $direction", {
+		'from-tag' => ft(), 'to-tag' => tt(), ICE => 'remove', %with,
+		sdp => moh_sdp('198.51.100.3', $call->{port} + 2, $call->{version}, $call->{format},
+			$direction, $call->{key}),
+	});
+}
+
+sub moh_rolled_back {
+	my ($call) = @_;
+	is(rtpe_req('rollback', "$call->{name}: rollback", { 'from-tag' => ft(), 'to-tag' => tt() })
+		->{'rolled-back'}, 1, "$call->{name}: rolled back");
+}
+
+sub accepted_hold {
+	my ($call, @moh) = @_;
+	moh_offer($call, 'sendonly', @moh);
+	moh_answer($call, 'recvonly');
+}
+
+sub accepted_resume {
+	my ($call) = @_;
+	moh_offer($call, 'sendrecv');
+	moh_answer($call, 'sendrecv');
+}
+
+# as a phone with SDES takes a packet; undef when it refuses it
+sub moh_decrypted {
+	my ($call, $packet) = @_;
+	my $ssrc = unpack('x8 N', $packet);
+	$call->{contexts}{$ssrc} //= srtp_context($call->{hears_with});
+	return srtp_decrypt($call->{contexts}{$ssrc}, $packet);
+}
+
+# what has arrived at one phone, decrypted; undef for a packet that it refuses
+sub moh_received {
+	my ($call, $side) = @_;
+	my @packets;
+	while (IO::Select->new($call->{$side})->can_read(0)) {
+		$call->{$side}->recv(my $packet, 65535) // last;
+		push @packets, $side eq 'b' && $call->{key}
+			? scalar(moh_decrypted($call, $packet)) : $packet;
+	}
+	return @packets;
+}
+
+# Both speak $count times, every 20 ms. What each phone hears: { voice => packets,
+# music => streams, refused => packets }; the number of music packets is in $call->{music_packets}.
+sub moh_talk {
+	my ($call, $count) = @_;
+	my %arrived;
+	for (1 .. $count) {
+		my $seq = ++$call->{seq};
+		my ($type) = $call->{format} =~ /^(\d+)/;
+		snd($call->{a}, $call->{to_a}, rtp(8, $seq & 0xffff, $seq * 160, 0x1111, "\x55" x 160));
+		my $packet = rtp($type, $seq & 0xffff, $seq * 160, 0x2222, "\x66" x 160);
+		$packet = srtp_encrypt($call->{speaks_with} //= srtp_context($call->{key}), $seq, $packet)
+			if $call->{key};
+		snd($call->{b}, $call->{to_b}, $packet);
+		# at once, as a socket of the tests can be full after 10 packets
+		push @{$arrived{$_}}, moh_received($call, $_) for 'a', 'b';
+		Time::HiRes::sleep(0.02);
+	}
+	# the last ones are still on their way
+	Time::HiRes::sleep(0.05);
+	my %heard = (a => {}, b => {});
+	my %last;
+	$call->{music_packets} = 0;
+	for my $side ('a', 'b') {
+		for my $packet (@{$arrived{$side}}, moh_received($call, $side)) {
+			if (!defined($packet)) {
+				$heard{$side}{refused}++;
+				next;
+			}
+			my (undef, undef, $seq, undef, $ssrc, $payload) = unpack('CCnNN a*', $packet);
+			if ($payload eq substr($payload, 0, 1) x length($payload)) {
+				$heard{$side}{voice}++;
+				next;
+			}
+			# a gap is another stream, too
+			$heard{$side}{music}++ unless defined($last{$side}{$ssrc})
+				&& (($last{$side}{$ssrc} + 1) & 0xffff) == $seq;
+			$last{$side}{$ssrc} = $seq;
+			$call->{music_packets}++;
+		}
+	}
+	return \%heard;
+}
+
+# What B hears: 'voice', and A hears B; or, on hold, 'music' and A hears nothing. 'no music' is a
+# hold whose music has ended or could not start: only the music blocks the voice of A, and this A
+# goes on speaking.
+sub moh_heard {
+	my ($call, $when, $b_hears) = @_;
+	# what is still on its way
+	Time::HiRes::sleep(0.05);
+	for my $side ('a', 'b') {
+		moh_received($call, $side);
+	}
+	my $heard = moh_talk($call, 25);
+	my $name = "$call->{name}, $when";
+	is_deeply($heard->{a}, $b_hears eq 'voice' ? { voice => 25 } : {},
+		"$name: A hears " . ($b_hears eq 'voice' ? 'the voice' : 'nothing'));
+	is_deeply($heard->{b}, { voice => { voice => 25 }, music => { music => 1 },
+			'no music' => { voice => 25 } }->{$b_hears},
+		"$name: B hears " . ($b_hears eq 'music' ? 'one stream of music' : 'only the voice'));
+	cmp_ok($call->{music_packets}, '>=', 20, "$name: the music goes on")
+		if $b_hears eq 'music';
+}
+
+for my $reflected (0, 1) {
+	my $name = 'MoH, refused hold' . ($reflected ? ', reflected' : '');
+	my @moh = $reflected ? (moh => { mode => 'reflect' }) : ();
+	my $call = moh_call($name, $reflected
+		? (moh_a => { 'db-id' => 123 }, moh_b => { blob => $wav_file }) : ());
+	moh_heard($call, 'before', 'voice');
+	moh_offer($call, 'sendonly', @moh);
+	moh_heard($call, 'offer open', 'music');
+	moh_rolled_back($call);
+	moh_heard($call, 'after the rollback', 'voice');
+	# the phone asks again, for example after a 407
+	accepted_hold($call, @moh);
+	moh_heard($call, 'the same hold accepted', 'music');
+	accepted_resume($call);
+	moh_heard($call, 'accepted resume', 'voice');
+}
+
+my $b_key = encode_base64('1234567890' x 3, '');
+for my $run (
+	['', {}],
+	[', reflected', { moh_a => { 'db-id' => 123 }, moh_b => { blob => $wav_file } },
+		{ moh => { mode => 'reflect' } }],
+	[', translated', { format => '0 PCMU/8000',
+		offer => { codec => { mask => ['PCMA'], transcode => ['PCMU'] } } }],
+	[', SDES after a rollover, A moves', { key => $b_key, seq => 65515,
+		offer => { 'transport-protocol' => 'RTP/SAVP', SDES => ['only-AES_CM_128_HMAC_SHA1_80'] } },
+		{}, 'moved'],
+) {
+	my ($what, $with, $hold, $moved) = @$run;
+	my $call = moh_call("MoH, refused resume$what", %$with);
+	moh_heard($call, 'before', 'voice');
+	accepted_hold($call, %{$hold // {}});
+	moh_heard($call, 'on hold', 'music');
+	moh_offer($call, 'sendrecv', $moved ? (moved => 1) : ());
+	moh_heard($call, 'offer open', 'voice') unless $moved;
+	moh_rolled_back($call);
+	moh_heard($call, 'after the rollback', 'music');
+	accepted_resume($call);
+	moh_heard($call, 'accepted resume', 'voice');
+}
+
+{
+	my $call = moh_call('MoH, refused refresh of the hold');
+	accepted_hold($call);
+	moh_heard($call, 'on hold', 'music');
+	moh_offer($call, 'sendonly');
+	moh_rolled_back($call);
+	moh_heard($call, 'after the rollback', 'music');
+}
+
+# music that the application has started is not touched
+{
+	my $call = moh_call('play media and a refused refresh');
+	rtpe_req('play media', "$call->{name}: play", {
+		'from-tag' => tt(), blob => $wav_file, 'repeat-times' => 100,
+	});
+	my $both = { voice => 25, music => 1 };
+	is_deeply(moh_talk($call, 25)->{b}, $both, "$call->{name}, before: B hears both");
+	moh_offer($call, 'sendrecv');
+	moh_rolled_back($call);
+	moh_talk($call, 5);
+	is_deeply(moh_talk($call, 25)->{b}, $both, "$call->{name}, after the rollback: B hears both");
+}
+
+# an announcement that blocks the voice, and that ends while the offer is open
+{
+	my $call = moh_call('announcement that blocks the voice, refused refresh');
+	rtpe_req('play media', "$call->{name}: play", {
+		'from-tag' => tt(), blob => $wav_file, 'repeat-times' => 5, flags => ['block egress'],
+	});
+	is_deeply(moh_talk($call, 10)->{b}, { music => 1 }, "$call->{name}, before: only the announcement");
+	moh_offer($call, 'sendrecv');
+	moh_talk($call, 30);
+	moh_heard($call, 'offer open', 'voice');
+	moh_rolled_back($call);
+	moh_heard($call, 'after the rollback', 'voice');
+}
+
+# the music cannot start again
+{
+	my $file = File::Temp->new(SUFFIX => '.wav');
+	binmode($file);
+	print $file $wav_file;
+	close($file);
+	my $call = moh_call('MoH, refused resume, the file is gone', moh_a => { file => "$file" },
+		moh_b => { 'db-id' => 123 });
+	accepted_hold($call);
+	moh_heard($call, 'on hold', 'music');
+	moh_offer($call, 'sendrecv');
+	unlink("$file");
+	moh_rolled_back($call);
+	moh_heard($call, 'after the rollback', 'no music');
+	accepted_resume($call);
+	moh_heard($call, 'accepted resume', 'voice');
+}
+
+# --- music that ends by itself ---
+
+NGCP::Rtpengine::AutoTest::shut_rtpe();
+undef $moh_call_before;
+autotest_start(qw(--config-file=test5.conf --moh-max-duration=800)) or die;
+
+{
+	my $call = moh_call('MoH, refused hold, the music has ended');
+	moh_offer($call, 'sendonly');
+	moh_talk($call, 60);
+	moh_heard($call, 'offer open', 'no music');
+	moh_rolled_back($call);
+	moh_heard($call, 'after the rollback', 'voice');
+	accepted_hold($call);
+	moh_heard($call, 'the next hold', 'music');
+}
+
+{
+	my $call = moh_call('MoH, refused resume, the music had ended');
+	accepted_hold($call);
+	moh_talk($call, 60);
+	moh_heard($call, 'on hold', 'no music');
+	moh_offer($call, 'sendrecv');
+	moh_rolled_back($call);
+	moh_heard($call, 'after the rollback', 'no music');
+	accepted_resume($call);
+	moh_heard($call, 'accepted resume', 'voice');
+	accepted_hold($call);
+	moh_heard($call, 'the next hold', 'music');
+}
 
 #done_testing;NGCP::Rtpengine::AutoTest::terminate('f00');exit;
 done_testing();

@@ -1854,6 +1854,77 @@ long long call_stop_media_for_ml(struct call_monologue *ml, unsigned int mp_idx)
 #endif
 }
 
+// --- hold music and a rollback; an offer uses only call_ml_moh_plays(), for the snapshot ---
+
+#ifdef WITH_TRANSCODING
+static struct media_player *ml_default_player(const struct call_monologue *ml) {
+	return ml->audio ? ml->audio->players[MP_DEFAULT] : NULL;
+}
+
+// a player in the kernel has no next_run
+static bool media_player_runs(const struct media_player *mp) {
+	return mp->next_run
+		|| (mp->cache_entry && mp->cache_entry->kernel_idx != KERNEL_IDX_NONE);
+}
+
+/* The strings in the options of a stopped player may be freed. Their lengths and the number
+ * still tell whose music it was. */
+static bool moh_is_from(const media_player_opts_t *opts, const struct call_monologue *ml) {
+	return opts->file.len == ml->moh_file.len && opts->blob.len == ml->moh_blob.len
+		&& (long long) opts->db_id == ml->moh_db_id;
+}
+#endif
+
+// opts.moh stays set when the music has ended by itself
+bool call_ml_moh_plays(const struct call_monologue *ml) {
+#ifdef WITH_TRANSCODING
+	const struct media_player *mp = ml_default_player(ml);
+	return mp && mp->opts.moh && media_player_runs(mp);
+#else
+	return false;
+#endif
+}
+
+/* The rejected offer has started music. Also when it has ended by itself since then: opts.moh
+ * would keep the next hold without music. */
+void call_ml_stop_refused_moh(struct call_monologue *ml) {
+#ifdef WITH_TRANSCODING
+	const struct media_player *mp = ml_default_player(ml);
+	if (mp && mp->opts.moh)
+		call_stop_media_for_ml(ml, MP_DEFAULT);
+#endif
+}
+
+/* The rejected offer has stopped the music: starts it again, with the same options as
+ * call_check_moh(). The flags of the music come from the snapshot. */
+void call_ml_restart_moh(struct call_monologue *ml, struct call_monologue *other) {
+#ifdef WITH_TRANSCODING
+	const struct media_player *mp = ml_default_player(ml);
+	// never stopped, or something else was started since then
+	if (mp && (mp->opts.moh || media_player_runs(mp)))
+		return;
+
+	// normally the music of the other side, with 'reflect' the own one
+	struct call_monologue *source = other;
+	if (mp && !moh_is_from(&mp->opts, other) && moh_is_from(&mp->opts, ml))
+		source = ml;
+
+	media_player_opts_t opts = MPO(
+			.repeat = rtpe_config.moh_max_repeats,
+			.duration_spent = rtpe_config.moh_max_duration,
+			.start_pos = 0,
+			.block_egress = 1,
+			.file = source->moh_file,
+			.blob = source->moh_blob,
+			.db_id = source->moh_db_id,
+			.moh = 1,
+		);
+	const char *err = call_play_media_for_ml(ml, MP_DEFAULT, &opts, NULL);
+	if (err)
+		ilog(LOG_WARN, "Music on hold cannot go on after the rollback: %s", err);
+#endif
+}
+
 #ifdef WITH_TRANSCODING
 static int __mp_avio_read_wrap(void *opaque, uint8_t *buf, int buf_size) {
 	struct media_player_coder *c = opaque;

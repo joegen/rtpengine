@@ -6993,6 +6993,7 @@ static void checkpoint_offer_one(call_t *call, struct call_monologue *ml, bool e
 		return;
 	checkpoint_clear_snapshot(ml->checkpoint);
 	ml->checkpoint->snapshot = redis_snapshot_encode(call, ml);
+	ml->checkpoint->moh = call_ml_moh_plays(ml);
 	ml->checkpoint->pending = true;
 }
 
