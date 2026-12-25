@@ -1954,14 +1954,23 @@ or received since the offer are taken into account.
 
 DTLS fingerprint, TLS ID, and setup/role configuration are restored. An
 existing DTLS connection stays in use if the rejected offer has not replaced
-it. An offer replaces it with a new fingerprint, a new TLS ID, another role, an
-ICE restart without a TLS ID, or by removing DTLS. The old connection has then
-been closed already when the offer arrived, and a new handshake is necessary.
+it. An offer replaces it when it has another fingerprint, changes the DTLS role
+or removes DTLS, when it changes or leaves out a TLS ID which the previous SDP
+of the same side had, or when it restarts ICE and neither its SDP nor the
+previous SDP of the same side has a TLS ID. The flag `no-tls-id` in the offer
+prevents only this last case. A TLS ID which appears for the first time does
+not replace the connection. When an offer has replaced it, the old connection
+has already ended when the offer arrived, and a new handshake is necessary.
 
-Music on hold which the rejected offer has started is stopped, and music which
-it has stopped is started again from the beginning. Media started with a
-`play media` message is not changed, but if music on hold of the rejected offer
-has replaced it, then it does not come back.
+In a call without ICE, the rollback closes a DTLS connection which the peer has
+opened on a port that only the last rejected offer has used.
+
+Music on hold which the rejected offer has started is stopped. Music on hold
+which it has stopped is started again from the beginning, unless other media is
+playing by then or the call has been restored from Redis since the offer. If
+the rejected offer has named other music, that music may be played instead.
+Media started with a `play media` message is not changed, but if music on hold
+of the rejected offer has replaced it, then it does not come back.
 
 State the rejected offer introduced is removed as well as overwritten. An offer
 that upgraded a media to DTLS-SRTP, for example, leaves behind no TLS ID,
