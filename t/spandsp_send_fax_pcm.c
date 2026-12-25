@@ -114,10 +114,10 @@ int main(int argc, char **argv) {
 	struct timeval now, next;
 
 	setbuf(stdout, NULL);
-	gettimeofday(&now, NULL);
+	gettimeofday(&next, NULL);
 
 	while (!done) {
-		next = now;
+		// from the last time, not from now, or the delays add up
 		next.tv_usec += MICROSECONDS_PER_CHUNK;
 		while (next.tv_usec >= 1000000) {
 			next.tv_usec -= 1000000;
