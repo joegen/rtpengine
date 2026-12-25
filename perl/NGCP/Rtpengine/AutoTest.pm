@@ -281,13 +281,24 @@ sub rtp {
 	my $x = exts($exts);
 	return pack('CCnNN a* a*', 0x80 | ($x ? 0x90 : 0x00), $pt, $seq, $ts, $ssrc, $x, $payload);
 }
+# An ICE check without an answer is sent again with the same transaction ID, and the answer
+# can cross the next one. How often it comes says nothing, so a repeated one is no surprise.
+my %ice_checks;
+sub repeated_ice_check {
+	my ($sock, $packet) = @_;
+	my ($transaction) = $packet =~ /^\x00\x01..\x21\x12\xa4\x42(.{12})/s or return 0;
+	return $ice_checks{$sock->sockport() . $transaction}++;
+}
 sub rcv {
 	my ($sock, $port, $match, $cb, $cb_arg) = @_;
 	my @caller = caller;
 	my $p = '';
 	local $SIG{ALRM} = sub { die("recv timed out"); };
 	alarm(1);
-	my $addr = $sock->recv($p, 65535, 0) or die;
+	my $addr;
+	do {
+		$addr = $sock->recv($p, 65535, 0) or die;
+	} while (repeated_ice_check($sock, $p) && $p !~ $match);
 	alarm(0);
 	my ($hdr_mark, $pt, $seq, $ts, $ssrc, $payload) = unpack('CCnNN a*', $p);
 	if ($payload) {
