@@ -10,12 +10,14 @@ use IPC::Open3;
 use Time::HiRes;
 use POSIX ":sys_wait_h";
 use IO::Socket;
+use IO::Select;
 use Exporter;
 use Socket qw,inet_ntop,;
 
 
 our @ISA;
 our @EXPORT;
+our @EXPORT_OK;
 our $launch_cb;
 our $host;
 our $port;
@@ -27,6 +29,7 @@ BEGIN {
 		srtp_dec escape rtpm rtpmre reverse_tags new_ft new_tt crlf sdp_split rtpe_req offer_answer
 		autotest_init subscribe_request subscribe_answer publish create create_answer
 		use_json rtpe_raw_req last_resp);
+	our @EXPORT_OK = qw(audio_sdp media_port hear types);
 };
 
 
@@ -385,6 +388,38 @@ sub rtpm {
 		return rtpmre($pt, $seq, $ts, $ssrc, escape($payload), $exts);
 	}
 	return rtpmre($pt, $seq, $ts, $ssrc, '(' . escape($payload) . '|' . escape($alt_payload) . ')', $exts);
+}
+
+sub audio_sdp {
+	my ($port, $version, @formats) = @_;
+	my @types = map { /^(\d+)/ } @formats;
+	return "v=0\r\no=- 1 $version IN IP4 198.51.100.14\r\ns=rollback\r\n"
+		. "c=IN IP4 198.51.100.14\r\nt=0 0\r\nm=audio $port RTP/AVP @types\r\n"
+		. join('', map { "a=rtpmap:$_\r\n" } @formats) . "a=sendrecv\r\n";
+}
+sub media_port {
+	my ($response) = @_;
+	my ($port) = $response->{sdp} =~ /^m=\w+ (\d+)/m;
+	return $port;
+}
+# everything that arrives until it is quiet, as [payload type, payload, SSRC]
+sub hear {
+	my ($socket, $timeout) = @_;
+	my @heard;
+	my $select = IO::Select->new($socket);
+	while ($select->can_read($timeout)) {
+		my $packet = '';
+		defined($socket->recv($packet, 65535)) or last;
+		my (undef, $type, undef, undef, $ssrc, $payload) = unpack('CCnNN a*', $packet);
+		push @heard, [$type & 0x7f, $payload, $ssrc];
+	}
+	return @heard;
+}
+# how many packets of each payload type, from what hear() returns
+sub types {
+	my %types;
+	$types{$_->[0]}++ for @_;
+	return \%types;
 }
 
 sub ft { return $ft; }

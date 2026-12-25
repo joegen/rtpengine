@@ -4,12 +4,13 @@ use strict;
 use warnings;
 use NGCP::Rtpengine::Test;
 use NGCP::Rtpclient::SRTP;
-use NGCP::Rtpengine::AutoTest;
+use NGCP::Rtpengine::AutoTest qw(:DEFAULT audio_sdp media_port hear types);
 use Test::More;
 use POSIX;
 use Data::Dumper;
 use Bencode;
 use Socket;
+use IO::Select;
 
 
 autotest_start(qw(--config-file=test4.conf))
@@ -339,7 +340,142 @@ rcv_no($sock_b);
 rcv_no($sock_tc);
 rcv_no($sock_sig);
 
+# --- the remote transform after a rollback ---
 
+my ($remote_silent, %remote_requests);
+
+# answers what the daemon asks while one of our requests is open
+my $remote = sub {
+	my $select = IO::Select->new($sock_sig);
+	while ($select->can_read(0.4)) {
+		my $request = '';
+		my $from = $sock_sig->recv($request, 65535);
+		my ($id, $command) = $request =~ /^(\S+) d7:command\d+:(transform|delete)/ or next;
+		$remote_requests{$command}{$id} = 1;
+		next if $remote_silent;
+		my %answer = (result => 'ok');
+		if ($command eq 'transform') {
+			($port_tc) = $request =~ /4:porti(\d+)e/;
+			%answer = (result => 'ok', 'call-id' => 'foobar', 'from-tag' => 'yolo',
+				media => [{ id => 'id', family => 'IP4', address => '198.51.100.18',
+					port => $sock_tc->sockport() }]);
+		}
+		$sock_sig->send("$id " . Bencode::bencode(\%answer), 0, $from);
+	}
+};
+
+sub remote_req {
+	my ($command, $name, $request) = @_;
+	%remote_requests = ();
+	local $NGCP::Rtpengine::req_cb = $remote;
+	return rtpe_req($command, $name, $request);
+}
+
+sub transforms {
+	return scalar(keys %{$remote_requests{transform} // {}});
+}
+
+my $remote_port = 3100;
+my $remote_seq = 1000;
+
+sub transform_call {
+	my ($name, $format_b) = @_;
+	$remote_silent = 0;
+	$remote_port += 10;
+	($sock_a, $sock_b, $sock_tc) = new_call(['198.51.100.14', $remote_port],
+		['198.51.100.14', $remote_port + 2], ['198.51.100.18', $remote_port + 4]);
+	my ($codec) = $format_b =~ /(\w+)\//;
+	my %request = (flags => ['track-state'], codec => { mask => ['PCMA'], transcode => [$codec] });
+	my $to_b = media_port(remote_req('offer', "$name: offer", {
+		'from-tag' => ft(), %request, sdp => audio_sdp($remote_port, 1, '8 PCMA/8000'),
+	}));
+	my $to_a = media_port(remote_req('answer', "$name: answer", {
+		'from-tag' => ft(), 'to-tag' => tt(), sdp => audio_sdp($remote_port + 2, 1, $format_b),
+	}));
+	return ($to_a, $to_b, \%request);
+}
+
+# A speaks PCMA; returns what the remote and B get
+sub speak_pcma {
+	my ($to_a) = @_;
+	for (1 .. 10) {
+		$remote_seq++;
+		snd($sock_a, $to_a, rtp(8, $remote_seq, $remote_seq * 160, 0x7894561, "\x2a" x 160));
+		Time::HiRes::sleep(0.02);
+	}
+	return ([hear($sock_tc, 0.1)], [hear($sock_b, 0.1)]);
+}
+
+sub through_the_remote {
+	my ($name, $to_a, $to_b) = @_;
+	my ($remote_gets, $b_gets) = speak_pcma($to_a);
+	is_deeply(types(@$remote_gets), { 8 => 10 }, "$name: the remote gets A's packets");
+	is_deeply(types(@$b_gets), {}, "$name: B gets none of them");
+	snd($sock_tc, $port_tc, rtp(0, $remote_seq, $remote_seq * 160, 0x7894561, "\x22" x 160));
+	is_deeply([map { [@$_[0, 1]] } hear($sock_b, 0.1)], [[0, "\x22" x 160]],
+		"$name: B gets the remote's packet");
+	for (1 .. 10) {
+		$remote_seq++;
+		snd($sock_b, $to_b, rtp(0, $remote_seq, $remote_seq * 160, 0x1234693, "\x00" x 160));
+		Time::HiRes::sleep(0.02);
+	}
+	is_deeply(types(hear($sock_a, 0.1)), { 8 => 10 }, "$name: A gets its own type");
+}
+
+{
+	my $name = 'refused refresh with a remote transform';
+	my ($to_a, $to_b, $request) = transform_call($name, '0 PCMU/8000');
+	is(transforms(), 1, "$name: the remote is asked");
+	through_the_remote("$name, before", $to_a, $to_b);
+	remote_req('offer', "$name: offer", { 'from-tag' => ft(), 'to-tag' => tt(), %$request,
+		sdp => audio_sdp($remote_port, 2, '8 PCMA/8000') });
+	is(remote_req('rollback', "$name: rollback", { 'from-tag' => ft(), 'to-tag' => tt() })
+		->{'rolled-back'}, 1, "$name: rolled back");
+	is(transforms(), 0, "$name: the remote is not asked again");
+	through_the_remote($name, $to_a, $to_b);
+	remote_req('delete', "$name: delete", { 'delete-delay' => 0 });
+}
+
+for my $silent (0, 1) {
+	my $name = 'the refused offer ends the remote transform' . ($silent ? ', silent remote' : '');
+	my ($to_a, $to_b) = transform_call($name, '0 PCMU/8000');
+	remote_req('offer', "$name: offer", { 'from-tag' => tt(), 'to-tag' => ft(),
+		flags => ['track-state'], sdp => audio_sdp($remote_port + 2, 2, '8 PCMA/8000') });
+	$remote_silent = $silent;
+	is(remote_req('rollback', "$name: rollback", { 'from-tag' => tt(), 'to-tag' => ft() })
+		->{'rolled-back'}, 1, "$name: rolled back");
+	is(transforms(), 1, "$name: the remote is asked once");
+	if ($silent) {
+		my ($remote_gets, $b_gets) = speak_pcma($to_a);
+		is_deeply(types(@$remote_gets), {}, "$name: nothing goes to the remote");
+		is_deeply(types(@$b_gets), { 0 => 10 }, "$name: B gets its own type");
+	}
+	else {
+		through_the_remote($name, $to_a, $to_b);
+	}
+	$remote_silent = 0;
+	remote_req('delete', "$name: delete", { 'delete-delay' => 0 });
+}
+
+{
+	# the configuration also has a remote for PCMU to G722, which must not be used
+	# for the helper that the refused offer has made
+	my $name = 'the refused offer starts a remote transform';
+	my ($to_a) = transform_call($name, '9 G722/8000');
+	is(transforms(), 0, "$name: the agreed formats need no remote");
+	remote_req('offer', "$name: offer", { 'from-tag' => tt(), 'to-tag' => ft(),
+		flags => ['track-state'], codec => { mask => ['PCMU'], transcode => ['PCMA'] },
+		sdp => audio_sdp($remote_port + 2, 2, '0 PCMU/8000') });
+	is(transforms(), 1, "$name: the refused formats need it");
+	is(remote_req('rollback', "$name: rollback", { 'from-tag' => tt(), 'to-tag' => ft() })
+		->{'rolled-back'}, 1, "$name: rolled back");
+	is(transforms(), 0, "$name: the remote is not asked at the rollback");
+	speak_pcma($to_a); # a new G722 encoder holds its first packet back
+	my ($remote_gets, $b_gets) = speak_pcma($to_a);
+	is_deeply(types(@$remote_gets), {}, "$name: nothing goes to the remote");
+	is_deeply(types(@$b_gets), { 9 => 10 }, "$name: B gets its own type");
+	remote_req('delete', "$name: delete", { 'delete-delay' => 0 });
+}
 
 done_testing();
 #done_testing;NGCP::Rtpengine::AutoTest::terminate('f00');exit;

@@ -450,6 +450,7 @@ static void __handler_shutdown(struct codec_handler *handler) {
 	handler->kernelize = false;
 	handler->transcoder = false;
 	handler->output_handler = handler; // reset to default
+	handler->packet_encoded = packet_encoded_rtp;
 	handler->packet_decoded = packet_decoded_encode;
 	handler->dtmf_payload_type = -1;
 	handler->real_dtmf_payload_type = -1;

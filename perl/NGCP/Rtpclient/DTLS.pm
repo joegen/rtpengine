@@ -154,6 +154,8 @@ sub _kill_openssl_child {
 
 sub DESTROY {
 	my ($self) = @_;
+	# waiting for a child must not change the exit code of the script
+	local $?;
 
 	$self->_kill_openssl_child();
 }

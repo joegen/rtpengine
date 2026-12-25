@@ -3,12 +3,17 @@
 use strict;
 use warnings;
 use NGCP::Rtpengine::Test;
-use NGCP::Rtpengine::AutoTest;
+use NGCP::Rtpengine::AutoTest qw(:DEFAULT media_port);
 use NGCP::Rtpclient::ICE;
 use NGCP::Rtpclient::DTLS;
+use NGCP::Rtpclient::SRTP;
+use MIME::Base64;
 use IO::Multiplex;
+use IO::Select;
+use IO::Socket;
 use Socket qw(MSG_DONTWAIT);
 use Test::More;
+use Time::HiRes;
 
 autotest_start(qw(--config-file=none -t -1 -i 203.0.113.1
 		-n 2223 -c 12345 -f -L 7 -E -u 2222)) or die;
@@ -521,5 +526,780 @@ my $ver_same = rtpe_req('offer', 'version: identical re-offer', {
 });
 is(origin_version($ver_same->{sdp}), origin_version($ver_next->{sdp}),
 	'an identical SDP after a rollback keeps its version');
+
+# --- the sound after a rollback ---
+#
+# In a transcoded call the rollback has to give both sides their own format
+# back. The sound is checked by payload type and content: packets that are only
+# counted look fine even when they carry the other side's format.
+sub audio_sdp {
+	my ($address, $port, $version, $direction, $formats, @attributes) = @_;
+	my @types = map { /^(\d+)/ } @$formats;
+	return "v=0\r\no=- 1 $version IN IP4 $address\r\ns=rollback-audio\r\n"
+		. "c=IN IP4 $address\r\nt=0 0\r\nm=audio $port RTP/AVP @types\r\n"
+		. join('', map { "a=rtpmap:$_\r\n" } @$formats)
+		. join('', map { "a=$_\r\n" } @attributes, $direction);
+}
+
+sub rolled_back {
+	my ($name, $from_tag, $to_tag) = @_;
+	is(rtpe_req('rollback', "$name: rollback", {
+		'from-tag' => $from_tag, 'to-tag' => $to_tag,
+	})->{'rolled-back'}, 1, "$name: rolled back");
+}
+
+# a phone: its socket, the port it sends to and the RTP stream that it sends; the
+# payload can be a list that is repeated
+sub phone {
+	my ($socket, $type, $step, $payload, $ssrc) = @_;
+	return { socket => $socket, type => $type, step => $step, payload => $payload,
+		ssrc => $ssrc, seq => 1000, ts => 50000 };
+}
+
+sub speak {
+	my ($phone, %packet) = @_;
+	$phone->{seq}++;
+	$phone->{ts} += $phone->{step};
+	my $payload = $packet{payload} // $phone->{payload};
+	$payload = $payload->[$phone->{seq} % @$payload] if ref($payload);
+	my $packet = rtp(($packet{type} // $phone->{type}) | ($packet{marker} ? 0x80 : 0),
+		$phone->{seq} & 0xffff, ($packet{ts} // $phone->{ts}) & 0xffffffff, $phone->{ssrc},
+		$payload);
+	$packet = srtp_encrypt($phone->{sends_with}, $phone->{seq}, $packet) if $phone->{sends_with};
+	snd($phone->{socket}, $phone->{port}, $packet);
+}
+
+my $srtp_suite = $NGCP::Rtpclient::SRTP::crypto_suites{AES_CM_128_HMAC_SHA1_80};
+
+my $sdes_key = encode_base64('1234567890' x 3, '');
+
+sub sdes_key_of {
+	my ($sdp) = @_;
+	my ($key) = $sdp =~ /^a=crypto:\d+ AES_CM_128_HMAC_SHA1_80 inline:([^|\s]+)/m;
+	return $key;
+}
+
+sub srtp_context {
+	my ($key) = @_;
+	my %context;
+	@context{qw(key auth salt)} = NGCP::Rtpclient::SRTP::gen_rtp_session_keys(
+		NGCP::Rtpclient::SRTP::decode_inline_base64($key, $srtp_suite));
+	return \%context;
+}
+
+# the module counts the rollover up by itself when it sees sequence number 0
+sub srtp_rollover {
+	my ($index) = @_;
+	return ($index >> 16) - (($index & 0xffff) ? 0 : 1);
+}
+
+sub srtp_encrypt {
+	my ($context, $index, $packet) = @_;
+	my ($encrypted) = NGCP::Rtpclient::SRTP::encrypt_rtp($srtp_suite,
+		@$context{qw(key salt auth)}, srtp_rollover($index), '', 0, 0, 0, $packet);
+	return $encrypted;
+}
+
+# Takes a packet as a phone does (RFC 3711 3.3.1 and 3.3.2): the rollover count
+# is estimated from the highest index so far, the tag has to fit, and a packet
+# that is older than the replay window or was seen before is refused.
+sub srtp_decrypt {
+	my ($context, $packet) = @_;
+	my $seq = unpack('x2 n', $packet);
+	my $highest = $context->{highest} // $seq;
+	my $index = ($highest & ~0xffff) | $seq;
+	$index += 0x10000 if $index < $highest - 0x8000;
+	$index -= 0x10000 if $index > $highest + 0x8000 && $index >= 0x10000;
+	my ($plain, undef, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtp($srtp_suite,
+		@$context{qw(key salt auth)}, srtp_rollover($index), $packet);
+	return if $tag ne substr($hmac, 0, length($tag));
+	return if $index <= $highest - 64 || $context->{seen}{$index}++;
+	$context->{highest} = $index if !defined($context->{highest}) || $index > $highest;
+	return $plain;
+}
+
+sub hear {
+	my ($phone, $timeout) = @_;
+	my @heard;
+	my $select = IO::Select->new($phone->{socket});
+	while ($select->can_read($timeout)) {
+		my $packet = '';
+		defined($phone->{socket}->recv($packet, 65535, MSG_DONTWAIT)) or last;
+		my (undef, $type, $seq, $ts, $ssrc, $payload) = unpack('CCnNN a*', $packet);
+		my $refused = 0;
+		if ($phone->{hears_with}) {
+			my $plain = srtp_decrypt($phone->{hears_with}, $packet);
+			$refused = !defined($plain);
+			$payload = substr($plain, 12) unless $refused;
+		}
+		push @heard, { type => $type & 0x7f, seq => $seq, ts => $ts, ssrc => $ssrc,
+			payload => $payload, refused => $refused };
+	}
+	return @heard;
+}
+
+# the phones speak at the same time; returns what each of them heard
+sub talk {
+	my ($count, @phones) = @_;
+	my @heard = map { [] } @phones;
+	for my $tick (1 .. $count) {
+		for my $phone (@phones) {
+			speak($phone) if $phone->{port} && !$phone->{mute}
+				&& $tick % ($phone->{every} // 1) == 0;
+		}
+		Time::HiRes::sleep(0.02);
+		push @{$heard[$_]}, hear($phones[$_], 0) for 0 .. $#phones;
+	}
+	push @{$heard[$_]}, hear($phones[$_], 0.15) for 0 .. $#phones;
+	return @heard;
+}
+
+sub types {
+	my ($heard) = @_;
+	my %types;
+	$types{$_->{type}}++ for @$heard;
+	return \%types;
+}
+
+# all packets have the wanted type, and the last one carries the wanted sound
+sub sounds_like {
+	my ($heard, $count, $type, $payload, $name) = @_;
+	is_deeply(types($heard), { $type => $count }, "$name: $count packets of type $type");
+	is(unpack('H*', @$heard ? $heard->[-1]{payload} : ''), unpack('H*', $payload),
+		"$name: the other side's voice") if defined $payload;
+}
+
+# Where the counts of a stream do not go on. Packets may be missing: then the
+# sequence number shows the gap, and the timestamp of a transcoded stream goes on
+# by one packet at least (a plain loss without any offer looks the same).
+sub jumps {
+	my ($heard, $step) = @_;
+	my @jumps;
+	for my $i (1 .. $#$heard) {
+		my ($last, $this) = @$heard[$i - 1, $i];
+		my $seq = ($this->{seq} - $last->{seq}) & 0xffff;
+		my $ts = ($this->{ts} - $last->{ts}) & 0xffffffff;
+		push @jumps, "packet $i: type $last->{type} to $this->{type}, seq +$seq, ts +$ts"
+				. ($this->{ssrc} != $last->{ssrc} ? ', new SSRC' : '')
+			if $seq == 0 || $seq >= 0x8000 || $ts < $step || $ts > $seq * $step || $ts % $step
+				|| $this->{ssrc} != $last->{ssrc};
+	}
+	return \@jumps;
+}
+
+# Writes down the jumps at the offer and at the rollback, and where the payload type
+# changes. While the offer is open another format can have another step.
+sub note_jumps {
+	my ($name, $step, $before, $open, $after) = @_;
+	my %border = map { $_ => 1 } scalar(@$before), @$before + @$open;
+	my @jumps = grep {
+		my ($packet, $last, $this) = /^packet (\d+): type (\d+) to (\d+),/;
+		$border{$packet} || $last != $this;
+	} @{jumps([@$before, @$open, @$after], $step)};
+	note("$name: " . (join('; ', @jumps) || 'no jump'));
+}
+
+sub ulaw {
+	my ($sample) = @_;
+	my $sign = $sample < 0 ? 0x80 : 0;
+	$sample = abs(int($sample)) + 132;
+	my $exponent = 7;
+	$exponent-- while $exponent > 0 && !($sample & (0x80 << $exponent));
+	return chr(~($sign | $exponent << 4 | ($sample >> ($exponent + 3) & 15)) & 0xff);
+}
+
+sub alaw {
+	my ($sample) = @_;
+	my $sign = $sample < 0 ? 0 : 0x80;
+	$sample = abs(int($sample)) >> 4;
+	my $exponent = $sample > 15 ? 1 : 0;
+	while ($sample > 31) {
+		$sample >>= 1;
+		$exponent++;
+	}
+	return chr(($sign | $exponent << 4 | ($sample & 15)) ^ 0x55);
+}
+
+# 440 Hz, which is no key press; five packets, so that the tone goes on when they are
+# repeated
+sub tone {
+	my ($encode, $length) = @_;
+	return [map {
+		my $start = $_ * $length;
+		join('', map { $encode->(8000 * sin(2 * 3.14159265 * 440 * $_ / 8000)) }
+			$start .. $start + $length - 1);
+	} 0 .. 4];
+}
+
+# a packet of PCMU or PCMA with sound: silence and faint noise do not count
+sub is_loud {
+	my ($packet) = @_;
+	my $inverted = $packet->{type} == 8 ? 0x55 : 0xff;
+	return scalar(grep { (($_ ^ $inverted) & 0x7f) >= 0x30 } unpack('C*', $packet->{payload}));
+}
+
+# A format that cannot be compared byte for byte: the phone sends back what it has
+# heard, and the other one, with PCMU or PCMA, has to hear the sound again.
+sub sound_comes_back {
+	my ($name, $heard, $phone, $other) = @_;
+	my @back;
+	for my $packet (grep { !$_->{refused} } @$heard) {
+		speak($phone, payload => $packet->{payload});
+		Time::HiRes::sleep(0.02);
+		push @back, hear($other, 0);
+	}
+	push @back, hear($other, 0.15);
+	my $loud = grep { is_loud($_) } @back;
+	ok($loud >= 10 && $loud * 2 >= @back, "$name: the sound comes back")
+		or diag("$loud of " . @back . ' packets are loud');
+}
+
+my @PCMU = ('0 PCMU/8000');
+my @PCMA = ('8 PCMA/8000');
+my %to_pcma = (codec => { mask => ['PCMU'], transcode => ['PCMA'] });
+my %to_pcmu = (codec => { mask => ['PCMA'], transcode => ['PCMU'] });
+# the same sound in both formats
+my ($voice_a, $voice_a_pcma) = ("\x55" x 160, "\x73" x 160);
+my ($voice_b, $voice_b_pcmu) = ("\x66" x 160, "\x4a" x 160);
+my $audio_port = 20000;
+
+# offer and answer between two phones, each with its formats, flags and attributes
+sub agreed_call {
+	my ($name, $a, $b) = @_;
+	$audio_port += 20;
+	@$a{qw(address rtp_port)} = ('198.51.100.150', $audio_port);
+	@$b{qw(address rtp_port)} = ('198.51.100.151', $audio_port + 2);
+	($a->{socket}, $b->{socket}, $a->{moved}, $b->{moved}) = new_call(
+		[$a->{address}, $audio_port], [$b->{address}, $audio_port + 2],
+		[$a->{address}, $audio_port + 4], [$b->{address}, $audio_port + 6]);
+	$b->{port} = media_port(rtpe_req('offer', "$name: offer", {
+		'from-tag' => ft(), flags => ['track-state'], %{$a->{flags}},
+		sdp => audio_sdp($a->{address}, $a->{rtp_port}, 1, 'sendrecv', $a->{formats},
+			@{$a->{attributes} // []}),
+	}));
+	my $answer = rtpe_req('answer', "$name: answer", {
+		'from-tag' => ft(), 'to-tag' => tt(),
+		sdp => audio_sdp($b->{address}, $b->{rtp_port}, 1, 'sendrecv', $b->{formats}),
+	});
+	$a->{port} = media_port($answer);
+	my $key = sdes_key_of($answer->{sdp});
+	$a->{hears_with} = srtp_context($key) if $key;
+	return ($a, $b);
+}
+
+# PCMU at the caller, PCMA at the called side
+sub transcoded_call {
+	my ($name) = @_;
+	my $a = phone(undef, 0, 160, $voice_a, 0x1111);
+	my $b = phone(undef, 8, 160, $voice_b, 0x2222);
+	@$a{qw(formats flags)} = (\@PCMU, \%to_pcma);
+	@$b{qw(formats flags)} = (\@PCMA, \%to_pcmu);
+	return agreed_call($name, $a, $b);
+}
+
+sub both_sound_right {
+	my ($name, $a, $b) = @_;
+	my ($to_a, $to_b) = talk(20, $a, $b);
+	sounds_like($to_a, 20, 0, $voice_b_pcmu, "$name: A");
+	sounds_like($to_b, 20, 8, $voice_a_pcma, "$name: B");
+}
+
+# a refused change that is asked by one side, and the same one accepted
+sub change_offer {
+	my ($name, $change, $asker, $asker_tag, $other_tag, $version) = @_;
+	my $port = $asker->{rtp_port} + ($change eq 'move' ? 4 : 0);
+	return rtpe_req('offer', "$name: offer", {
+		'from-tag' => $asker_tag, 'to-tag' => $other_tag, flags => ['track-state'],
+		%{$asker->{flags}},
+		sdp => audio_sdp($asker->{address}, $port, $version,
+			$change eq 'hold' ? 'sendonly' : 'sendrecv', $asker->{formats},
+			@{$asker->{attributes} // []}),
+	});
+}
+
+for my $asked_by ('A', 'B') {
+	for my $change ('refresh', 'hold', 'move') {
+		my $name = "transcoded, $change by $asked_by";
+		my ($a, $b) = transcoded_call($name);
+		both_sound_right("$name, before", $a, $b);
+		my ($asker, $other) = $asked_by eq 'A' ? ($a, $b) : ($b, $a);
+		my ($asker_tag, $other_tag) = $asked_by eq 'A' ? (ft(), tt()) : (tt(), ft());
+
+		change_offer("$name, refused", $change, $asker, $asker_tag, $other_tag, 2);
+		rolled_back($name, $asker_tag, $other_tag);
+		both_sound_right("$name, after the rollback", $a, $b);
+
+		# the phone asks again, for example after a 407
+		$other->{port} = media_port(change_offer("$name, accepted", $change, $asker,
+			$asker_tag, $other_tag, 3));
+		$asker->{port} = media_port(rtpe_req('answer', "$name, accepted: answer", {
+			'from-tag' => $asker_tag, 'to-tag' => $other_tag,
+			sdp => audio_sdp($other->{address}, $other->{rtp_port}, 2,
+				$change eq 'hold' ? 'recvonly' : 'sendrecv', $other->{formats}),
+		}));
+		$asker->{socket} = $asker->{moved} if $change eq 'move';
+		$other->{mute} = 1 if $change eq 'hold';
+		my ($to_a, $to_b) = talk(20, $a, $b);
+		sounds_like($to_a, 20, 0, $voice_b_pcmu, "$name, accepted: A")
+			unless $change eq 'hold' && $asked_by eq 'A';
+		sounds_like($to_b, 20, 8, $voice_a_pcma, "$name, accepted: B")
+			unless $change eq 'hold' && $asked_by eq 'B';
+	}
+}
+
+# --- the refused offer lists only another format ---
+{
+	my $name = 'refused offer with only G722';
+	my ($a, $b) = transcoded_call($name);
+	my @before = talk(20, $a, $b);
+	rtpe_req('offer', "$name: offer", {
+		'from-tag' => ft(), 'to-tag' => tt(), flags => ['track-state'],
+		codec => { mask => ['G722'], transcode => ['PCMA'] },
+		sdp => audio_sdp($a->{address}, $a->{rtp_port}, 2, 'sendrecv', ['9 G722/8000']),
+	});
+	my @open = talk(10, $a, $b);
+	is(rollback()->{'rolled-back'}, 1, "$name: rolled back");
+	my @after = talk(20, $a, $b);
+	sounds_like($after[0], 20, 0, $voice_b_pcmu, "$name: A");
+	sounds_like($after[1], 20, 8, $voice_a_pcma, "$name: B");
+	for my $side (0, 1) {
+		note_jumps("$name: toward " . ('A', 'B')[$side], 160, $before[$side], $open[$side],
+			$after[$side]);
+	}
+}
+
+# --- a third party that listens in its own format ---
+{
+	my $name = 'transcoded with a listener';
+	my ($a, $b) = transcoded_call($name);
+	my $sock_c = IO::Socket::IP->new(Type => &SOCK_DGRAM, Proto => 'udp',
+		LocalHost => '198.51.100.152', LocalPort => $audio_port + 8) or die;
+	my $c = phone($sock_c, 9, 160, '', 0x3333);
+	rtpe_req('subscribe request', "$name: subscribe", {
+		'from-tag' => ft(), 'to-tag' => 'rollback-listener',
+		codec => { mask => ['all'], transcode => ['G722'] },
+	});
+	rtpe_req('subscribe answer', "$name: subscribe answer", {
+		'to-tag' => 'rollback-listener', flags => ['allow transcoding'],
+		sdp => audio_sdp('198.51.100.152', $audio_port + 8, 1, 'recvonly', ['9 G722/8000']),
+	});
+	talk(5, $a, $b, $c); # a G722 encoder holds its first packet back
+	my @heard = talk(20, $a, $b, $c);
+	sounds_like($heard[2], 20, 9, undef, "$name, before: listener");
+	change_offer("$name, refused", 'refresh', $a, ft(), tt(), 2);
+	is(rollback()->{'rolled-back'}, 1, "$name: rolled back");
+	@heard = talk(20, $a, $b, $c);
+	sounds_like($heard[0], 20, 0, $voice_b_pcmu, "$name: A");
+	sounds_like($heard[1], 20, 8, $voice_a_pcma, "$name: B");
+	sounds_like($heard[2], 20, 9, undef, "$name: listener");
+	my @last;
+	for my $voice (tone(\&ulaw, 160), "\xff" x 160) {
+		$a->{payload} = $voice;
+		push @last, (talk(20, $a, $b, $c))[2][-1]{payload};
+	}
+	isnt(unpack('H*', $last[0]), unpack('H*', $last[1]),
+		"$name: the listener hears if A speaks or not");
+	$sock_c->close();
+}
+
+# --- both sides ask at the same time and both are refused ---
+{
+	my $name = 'transcoded with glare';
+	my ($a, $b) = transcoded_call($name);
+	talk(10, $a, $b);
+	change_offer("$name: A", 'refresh', $a, ft(), tt(), 2);
+	change_offer("$name: B", 'refresh', $b, tt(), ft(), 2);
+	is(rtpe_req('rollback', "$name: first", {
+		'from-tag' => ft(), 'to-tag' => tt(),
+	})->{'rolled-back'}, 1, "$name: the first rollback applies");
+	is(rtpe_req('rollback', "$name: second", {
+		'from-tag' => tt(), 'to-tag' => ft(),
+	})->{'rolled-back'}, 0, "$name: nothing is left for the second");
+	both_sound_right($name, $a, $b);
+}
+
+# --- a forked call: the branches are rolled back one after the other ---
+{
+	my $name = 'transcoded and forked';
+	$audio_port += 20;
+	my ($sock_a, $sock_b, $sock_c) = new_call(['198.51.100.150', $audio_port],
+		['198.51.100.151', $audio_port + 2], ['198.51.100.152', $audio_port + 4]);
+	my $a = phone($sock_a, 0, 160, $voice_a, 0x1111);
+	my $c = phone($sock_c, 8, 160, $voice_b, 0x3333);
+	my ($tag_b, $tag_c) = (tt(), new_tt());
+	my %branch = ($tag_b => 'fork-b', $tag_c => 'fork-c');
+	my $version = 1;
+	my $offers = sub {
+		my %port;
+		for my $tag ($tag_b, $tag_c) {
+			$port{$tag} = media_port(rtpe_req('offer', "$name: offer $branch{$tag}", {
+				'from-tag' => ft(), 'via-branch' => $branch{$tag},
+				($version > 1 ? ('to-tag' => $tag) : ()),
+				flags => ['track-state'], %to_pcma,
+				sdp => audio_sdp('198.51.100.150', $audio_port, $version, 'sendrecv', \@PCMU),
+			}));
+		}
+		$version++;
+		return \%port;
+	};
+	$c->{port} = $offers->()->{$tag_c};
+	my %offset = ($tag_b => 2, $tag_c => 4);
+	for my $tag ($tag_b, $tag_c) {
+		$a->{port} = media_port(rtpe_req('answer', "$name: answer $branch{$tag}", {
+			'from-tag' => ft(), 'to-tag' => $tag, 'via-branch' => $branch{$tag},
+			sdp => audio_sdp($tag eq $tag_b ? '198.51.100.151' : '198.51.100.152',
+				$audio_port + $offset{$tag}, 1, 'sendrecv', \@PCMA),
+		}));
+	}
+	my @heard = talk(20, $a, $c);
+	sounds_like($heard[0], 20, 0, $voice_b_pcmu, "$name, before: A");
+	sounds_like($heard[1], 20, 8, $voice_a_pcma, "$name, before: C");
+	$offers->();
+	for my $tag ($tag_b, $tag_c) {
+		is(rtpe_req('rollback', "$name: rollback $branch{$tag}", {
+			'from-tag' => ft(), 'to-tag' => $tag, 'via-branch' => $branch{$tag},
+		})->{'rolled-back'}, 1, "$name: $branch{$tag} rolled back");
+	}
+	@heard = talk(20, $a, $c);
+	sounds_like($heard[0], 20, 0, $voice_b_pcmu, "$name: A");
+	sounds_like($heard[1], 20, 8, $voice_a_pcma, "$name: C");
+}
+
+# --- the counts of the packets go on over a rollback ---
+#
+# With two clock rates a new codec handler would start its time count somewhere
+# else. One minute of the call is skipped first, so that this is seen.
+my $opus_silence = "\xf8\xff\xfe";
+my $tone_pcmu = tone(\&ulaw, 160);
+my %opus_to_pcmu = (codec => { mask => ['opus'], transcode => ['PCMU'] });
+my %pcmu_to_opus = (codec => { mask => ['PCMU'], transcode => ['opus'] });
+my @OPUS = ('96 opus/48000/2', '97 telephone-event/48000', '101 telephone-event/8000');
+my @PCMU_EVENTS = ('0 PCMU/8000', '101 telephone-event/8000');
+
+sub opus_call {
+	my ($name, $formats_a, $formats_b, @attributes) = @_;
+	my $a = phone(undef, 96, 960, $opus_silence, 0x1111);
+	my $b = phone(undef, 0, 160, $tone_pcmu, 0x2222);
+	@$a{qw(formats flags attributes)} = ($formats_a, \%opus_to_pcmu, \@attributes);
+	@$b{qw(formats flags)} = ($formats_b, \%pcmu_to_opus);
+	return agreed_call($name, $a, $b);
+}
+
+sub skip_a_minute {
+	for my $phone (@_) {
+		$phone->{seq} += 3000;
+		$phone->{ts} += 3000 * $phone->{step};
+	}
+}
+
+for my $asked_by ('A', 'B') {
+	for my $change ('refresh', 'hold', 'move') {
+		my $name = "Opus and PCMU, $change by $asked_by";
+		my ($a, $b) = opus_call($name, \@OPUS, \@PCMU_EVENTS);
+		my ($asker, $asker_tag, $other_tag)
+			= $asked_by eq 'A' ? ($a, ft(), tt()) : ($b, tt(), ft());
+		talk(20, $a, $b);
+		skip_a_minute($a, $b);
+		talk(5, $a, $b);
+		my @before = talk(20, $a, $b);
+		change_offer($name, $change, $asker, $asker_tag, $other_tag, 2);
+		my @open = talk(5, $a, $b);
+		rolled_back($name, $asker_tag, $other_tag);
+		my @after = talk(20, $a, $b);
+		sounds_like($after[0], 20, 96, undef, "$name: A");
+		sounds_like($after[1], 20, 0, undef, "$name: B");
+		is_deeply(jumps([@{$before[0]}, @{$open[0]}, @{$after[0]}], 960), [],
+			"$name: the counts toward A go on");
+		is_deeply(jumps([@{$before[1]}, @{$open[1]}, @{$after[1]}], 160), [],
+			"$name: the counts toward B go on");
+		sound_comes_back($name, $after[0], $a, $b);
+	}
+}
+
+# Two kinds of refused offers make the counts jump. That is not caused by the
+# rollback, so it is only written down; the sound has to be right.
+{
+	for my $srtp (0, 1) {
+		my $name = 'refused offer adds PCMU, long packets' . ($srtp ? ', SDES' : '');
+		my @attributes = ('ptime:20',
+			$srtp ? "crypto:1 AES_CM_128_HMAC_SHA1_80 inline:$sdes_key" : ());
+		local $opus_to_pcmu{'transport-protocol'} = 'RTP/AVP' if $srtp;
+		local $opus_to_pcmu{SDES} = ['off'] if $srtp;
+		my ($a, $b) = opus_call($name, ['96 opus/48000/2'], \@PCMU, @attributes);
+		$a->{sends_with} = srtp_context($sdes_key) if $srtp;
+		@$b{qw(step every payload)} = (480, 3, tone(\&ulaw, 480));
+		my @before = talk(60, $a, $b);
+		sounds_like($before[0], 60, 96, undef, "$name, before: A");
+		rtpe_req('offer', "$name: offer", {
+			'from-tag' => ft(), 'to-tag' => tt(), flags => ['track-state'], %opus_to_pcmu,
+			sdp => audio_sdp($a->{address}, $a->{rtp_port}, 2, 'sendrecv',
+				['96 opus/48000/2', '0 PCMU/8000'], @attributes),
+		});
+		my @open = talk(15, $a, $b);
+		is(rollback()->{'rolled-back'}, 1, "$name: rolled back");
+		my @after = talk(30, $a, $b);
+		sounds_like($after[0], 30, 96, undef, "$name: A");
+		sounds_like($after[1], 30, 0, undef, "$name: B");
+		note_jumps("$name: toward A", 960, $before[0], $open[0], $after[0]);
+		note_jumps("$name: toward B", 160, $before[1], $open[1], $after[1]);
+		note("$name: refused by the phone after the rollback: "
+			. grep { $_->{refused} } @{$after[0]}) if $srtp;
+		sound_comes_back($name, $after[0], $a, $b);
+	}
+
+	my $name = 'key-press messages at another clock rate';
+	my ($a, $b) = opus_call($name, ['96 opus/48000/2', '101 telephone-event/8000'],
+		\@PCMU_EVENTS);
+	my @before = talk(20, $a, $b);
+	change_offer($name, 'refresh', $a, ft(), tt(), 2);
+	my @open = talk(5, $a, $b);
+	is(rollback()->{'rolled-back'}, 1, "$name: rolled back");
+	my @after = talk(20, $a, $b);
+	sounds_like($after[0], 20, 96, undef, "$name: A");
+	sounds_like($after[1], 20, 0, undef, "$name: B");
+	note_jumps("$name: toward A", 960, $before[0], $open[0], $after[0]);
+	note_jumps("$name: toward B", 160, $before[1], $open[1], $after[1]);
+	sound_comes_back($name, $after[0], $a, $b);
+}
+
+# --- key presses after a rollback ---
+my @key_tone = map {
+	my $offset = $_ * 160;
+	join('', map {
+		ulaw(8000 * (sin(2 * 3.14159265 * 697 * ($offset + $_) / 8000)
+			+ sin(2 * 3.14159265 * 1209 * ($offset + $_) / 8000)))
+	} 0 .. 159);
+} 0 .. 9;
+
+# One phone presses the key 1, as a tone or as messages of the given type. Returns
+# what the other one hears; its own type for messages is the last argument.
+sub press_key {
+	my ($presser, $listener, $event_type, $listens_type) = @_;
+	my @heard;
+	my $start;
+	for my $i (0 .. 34) {
+		if ($i < 5 || $i > 14) {
+			speak($presser, payload => "\xff" x 160);
+		}
+		elsif (!defined $event_type) {
+			speak($presser, payload => $key_tone[$i - 5]);
+		}
+		else {
+			$start //= $presser->{ts} + 160;
+			my $end = $i > 11;
+			speak($presser, type => $event_type, ts => $start, marker => $i == 5,
+				payload => pack('CCn', 1, 10 | ($end ? 0x80 : 0),
+					160 * (($end ? 12 : $i) - 4)));
+		}
+		Time::HiRes::sleep(0.02);
+		push @heard, hear($listener, 0);
+	}
+	push @heard, hear($listener, 0.15);
+	my %heard = (tone => 0, messages => 0, ends => 0, other => 0);
+	my %presses;
+	for my $packet (@heard) {
+		my ($event, $flags) = unpack('CC', $packet->{payload});
+		if ($packet->{type} == 0) {
+			$heard{tone}++ if $packet->{payload} !~ /^[\x7e\x7f\xfe\xff]*$/;
+		}
+		elsif (defined($listens_type) && $packet->{type} == $listens_type && $event == 1) {
+			$heard{messages}++;
+			$heard{ends}++ if $flags & 0x80;
+			$presses{$packet->{ts}} = 1;
+		}
+		else {
+			$heard{other}++;
+		}
+	}
+	$heard{presses} = keys %presses;
+	return \%heard;
+}
+
+for my $asked_by ('A', 'B') {
+	# the messages are only on one side; rtpengine converts in both directions
+	for my $messages_at ('A', 'B') {
+		my $name = "key presses, messages at $messages_at, refresh by $asked_by";
+		$audio_port += 20;
+		my ($sock_a, $sock_b) = new_call(['198.51.100.150', $audio_port],
+			['198.51.100.151', $audio_port + 2]);
+		my %phone = (A => phone($sock_a, 0, 160, '', 0x1111),
+			B => phone($sock_b, 0, 160, '', 0x2222));
+		my %codec = (codec => $messages_at eq 'A' ? { consume => ['telephone-event'] }
+			: { transcode => ['telephone-event'] });
+		my $offer_sdp = sub {
+			return audio_sdp('198.51.100.150', $audio_port, $_[0], 'sendrecv',
+				$messages_at eq 'A' ? (\@PCMU_EVENTS, 'fmtp:101 0-15') : (\@PCMU));
+		};
+		my $offer = rtpe_req('offer', "$name: offer", {
+			'from-tag' => ft(), flags => ['track-state'], %codec, sdp => $offer_sdp->(1),
+		});
+		$phone{B}{port} = media_port($offer);
+		my ($type) = $offer->{sdp} =~ /^a=rtpmap:(\d+) telephone-event/m;
+		my $answer_sdp = sub {
+			return audio_sdp('198.51.100.151', $audio_port + 2, $_[0], 'sendrecv',
+				$messages_at eq 'A' ? \@PCMU : ['0 PCMU/8000', "$type telephone-event/8000"]);
+		};
+		$phone{A}{port} = media_port(rtpe_req('answer', "$name: answer", {
+			'from-tag' => ft(), 'to-tag' => tt(), sdp => $answer_sdp->(1),
+		}));
+		my ($with, $without) = $messages_at eq 'A' ? ('A', 'B') : ('B', 'A');
+		$type = 101 if $messages_at eq 'A';
+		my $check = sub {
+			my ($when) = @_;
+			my $heard = press_key($phone{$with}, $phone{$without}, $type);
+			ok($heard->{tone} >= 5 && !$heard->{other}, "$name, $when: $without hears a tone")
+				or diag(explain($heard));
+			$heard = press_key($phone{$without}, $phone{$with}, undef, $type);
+			ok($heard->{messages} >= 5 && !$heard->{other}, "$name, $when: $with gets messages")
+				or diag(explain($heard));
+			ok($heard->{presses} == 1 && $heard->{ends},
+				"$name, $when: they are one key press with an end")
+				or diag(explain($heard));
+		};
+		$check->('before');
+		my ($asker_tag, $other_tag) = $asked_by eq 'A' ? (ft(), tt()) : (tt(), ft());
+		my $reverse = $messages_at eq 'A' ? { transcode => ['telephone-event'] }
+			: { consume => ['telephone-event'] };
+		rtpe_req('offer', "$name: refused offer", {
+			'from-tag' => $asker_tag, 'to-tag' => $other_tag, flags => ['track-state'],
+			$asked_by eq 'A' ? (%codec, sdp => $offer_sdp->(2))
+				: (codec => $reverse, sdp => $answer_sdp->(2)),
+		});
+		rolled_back($name, $asker_tag, $other_tag);
+		$check->('after the rollback');
+	}
+}
+
+# --- several formats are possible and one of them was chosen ---
+#
+# [name, formats of A, codec request, formats that B answers, format that A gets and
+# sends, format that B gets and sends]
+for my $chosen (
+	['format chosen for A', ['0 PCMU/8000', '9 G722/8000'],
+		{ mask => ['all'], accept => ['G722'], transcode => ['PCMA'] }, \@PCMA, 9, 8],
+	['format chosen by B', \@PCMU, { mask => ['PCMU'], transcode => ['PCMA', 'G722'] },
+		['9 G722/8000', '8 PCMA/8000'], 0, 9],
+) {
+	my ($name, $formats_a, $codec, $formats_b, $type_a, $type_b) = @$chosen;
+	$audio_port += 20;
+	my ($sock_a, $sock_b) = new_call(['198.51.100.150', $audio_port],
+		['198.51.100.151', $audio_port + 2]);
+	# the side without G722 speaks a tone
+	my $a = phone($sock_a, $type_a, 160, $type_a ? $voice_a : $tone_pcmu, 0x1111);
+	my $b = phone($sock_b, $type_b, 160, $type_b == 8 ? tone(\&alaw, 160) : $voice_b, 0x2222);
+	my %request = ('from-tag' => ft(), flags => ['track-state'], codec => $codec);
+	$b->{port} = media_port(rtpe_req('offer', "$name: offer", { %request,
+		sdp => audio_sdp('198.51.100.150', $audio_port, 1, 'sendrecv', $formats_a),
+	}));
+	$a->{port} = media_port(rtpe_req('answer', "$name: answer", {
+		'from-tag' => ft(), 'to-tag' => tt(),
+		sdp => audio_sdp('198.51.100.151', $audio_port + 2, 1, 'sendrecv', $formats_b),
+	}));
+	talk(5, $a, $b); # a G722 encoder holds its first packet back
+	my ($to_a, $to_b) = talk(20, $a, $b);
+	sounds_like($to_a, 20, $type_a, undef, "$name, before: A");
+	sounds_like($to_b, 20, $type_b, undef, "$name, before: B");
+	rtpe_req('offer', "$name: refused offer", { %request, 'to-tag' => tt(),
+		sdp => audio_sdp('198.51.100.150', $audio_port, 2, 'sendrecv', $formats_a),
+	});
+	is(rollback()->{'rolled-back'}, 1, "$name: rolled back");
+	($to_a, $to_b) = talk(20, $a, $b);
+	sounds_like($to_a, 20, $type_a, undef, "$name: A");
+	sounds_like($to_b, 20, $type_b, undef, "$name: B");
+	sound_comes_back($name, $type_a == 9 ? ($to_a, $a, $b) : ($to_b, $b, $a));
+}
+
+# --- SRTP in the form of RFC 8643 ---
+#
+# This form has the protocol name of plain RTP. After a rollback the media has to
+# be encrypted again, not only named as before.
+sub osrtp_sdp {
+	my ($phone, $port, $version, $protocol, $crypto) = @_;
+	my $sdp = audio_sdp($phone->{address}, $port, $version, 'sendrecv', $phone->{formats},
+		$crypto ? "crypto:1 AES_CM_128_HMAC_SHA1_80 inline:$sdes_key" : ());
+	$sdp =~ s{RTP/AVP}{$protocol};
+	return $sdp;
+}
+
+# [name, side with SRTP (undef: nobody), protocol, transcoded, changes]
+for my $osrtp (
+	['A offers it', 'A', 'RTP/AVP', 0, ['refresh', 'A'], ['refresh', 'B'], ['move', 'A'],
+		['refresh without a key', 'A']],
+	['A offers it, transcoded', 'A', 'RTP/AVP', 1, ['refresh', 'A']],
+	['rtpengine offers it to B', 'B', 'RTP/AVP', 0, ['refresh', 'A'], ['refresh', 'B']],
+	['A offers it with feedback', 'A', 'RTP/AVPF', 0, ['refresh', 'A']],
+	['only the refused offer has it', undef, 'RTP/AVP', 0, ['refresh', 'A']],
+) {
+	my ($case, $srtp_side, $protocol, $transcoded, @changes) = @$osrtp;
+	for my $change (@changes) {
+		my ($kind, $asked_by) = @$change;
+		my $name = "OSRTP: $case, $kind by $asked_by";
+		$audio_port += 20;
+		my ($sock_a, $sock_b) = new_call(['198.51.100.150', $audio_port],
+			['198.51.100.151', $audio_port + 2], ['198.51.100.150', $audio_port + 4]);
+		my $type_b = $transcoded ? 8 : 0;
+		my %phone = (A => phone($sock_a, 0, 160, $voice_a, 0x1111),
+			B => phone($sock_b, $type_b, 160, $voice_b, 0x2222));
+		@{$phone{A}}{qw(address formats)} = ('198.51.100.150', \@PCMU);
+		@{$phone{B}}{qw(address formats)} = ('198.51.100.151', $transcoded ? \@PCMA : \@PCMU);
+		my $secure = $srtp_side // '';
+		my %to_b = (flags => ['track-state'], $transcoded ? %to_pcma : (),
+			$secure eq 'B' ? (OSRTP => ['offer']) : ('transport-protocol' => 'RTP/AVP'));
+
+		my $offer = rtpe_req('offer', "$name: offer", { 'from-tag' => ft(), %to_b,
+			sdp => osrtp_sdp($phone{A}, $audio_port, 1, $protocol, $secure eq 'A') });
+		my $answer = rtpe_req('answer', "$name: answer", {
+			'from-tag' => ft(), 'to-tag' => tt(),
+			sdp => osrtp_sdp($phone{B}, $audio_port + 2, 1, 'RTP/AVP', $secure eq 'B') });
+		$phone{B}{port} = media_port($offer);
+		$phone{A}{port} = media_port($answer);
+		my $key;
+		if ($srtp_side) {
+			$key = sdes_key_of(($srtp_side eq 'A' ? $answer : $offer)->{sdp});
+			ok($key, "$name: $srtp_side gets a key") or next;
+			$phone{$srtp_side}{sends_with} = srtp_context($sdes_key);
+			$phone{$srtp_side}{hears_with} = srtp_context($key);
+		}
+		my $check = sub {
+			my ($when) = @_;
+			my ($to_a, $to_b) = talk(20, @phone{'A', 'B'});
+			is(scalar(grep { $_->{refused} } @$to_a, @$to_b), 0,
+				"$name, $when: the phone accepts all packets");
+			sounds_like($to_a, 20, 0, $transcoded ? $voice_b_pcmu : $voice_b, "$name, $when: A");
+			sounds_like($to_b, 20, $type_b, $transcoded ? $voice_a_pcma : $voice_a,
+				"$name, $when: B");
+		};
+		$check->('before');
+
+		my ($asker_tag, $other_tag) = $asked_by eq 'A' ? (ft(), tt()) : (tt(), ft());
+		my $crypto = $srtp_side ? $srtp_side eq $asked_by && $kind ne 'refresh without a key' : 1;
+		rtpe_req('offer', "$name: refused offer", {
+			'from-tag' => $asker_tag, 'to-tag' => $other_tag,
+			$asked_by eq 'A' ? %to_b : (flags => ['track-state']),
+			sdp => osrtp_sdp($phone{$asked_by}, $audio_port
+					+ ($asked_by eq 'B' ? 2 : $kind eq 'move' ? 4 : 0), 2,
+				$asked_by eq 'A' ? $protocol : 'RTP/AVP', $crypto),
+		});
+		talk(5, @phone{'A', 'B'}) if $kind eq 'refresh without a key';
+		rolled_back($name, $asker_tag, $other_tag);
+		$check->('after the rollback');
+
+		# the next SDP toward the phone names the encryption again
+		next unless $case eq 'A offers it' && $kind eq 'refresh' && $asked_by eq 'A';
+		my $next = rtpe_req('offer', "$name: accepted refresh by B", {
+			'from-tag' => tt(), 'to-tag' => ft(), flags => ['track-state'],
+			sdp => osrtp_sdp($phone{B}, $audio_port + 2, 2, 'RTP/AVP', 0),
+		});
+		like($next->{sdp}, qr{^m=audio \d+ RTP/AVP }m, "$name: the next SDP keeps the form");
+		is(sdes_key_of($next->{sdp}), $key, "$name: the next SDP has the agreed key");
+		my $accepted = rtpe_req('answer', "$name: answer to the refresh by B", {
+			'from-tag' => tt(), 'to-tag' => ft(),
+			sdp => osrtp_sdp($phone{A}, $audio_port, 3, $protocol, 1),
+		});
+		$phone{A}{port} = media_port($next);
+		$phone{B}{port} = media_port($accepted);
+		$check->('after the refresh by B');
+	}
+}
 
 done_testing;

@@ -13,6 +13,7 @@ use Socket;
 use IO::Socket::UNIX;
 use Data::Dumper;
 use Errno;
+use Time::HiRes;
 
 
 $ENV{RTPENGINE_EXTENDED_TESTS} or exit(); # tests only valid on amd64
@@ -677,6 +678,138 @@ NGCP::Rtpengine::AutoTest::shut_rtpe($cb);
 
 undef $kintf;
 unlink($ENV{MOCK_PEER});
+
+# --- a rollback takes the refused state out of the kernel ---
+#
+# This part has its own mock of the kernel, in a process of its own: it answers
+# and logs whatever the daemon writes, so nothing waits for a message that does
+# not come.
+my $mock_socket = $ENV{MOCK_PEER};
+my $mock_log = $mock_socket . '.log';
+$kintf = IO::Socket::UNIX->new(Type => SOCK_DGRAM(), Local => $mock_socket) or die;
+my $mock_pid = fork() // die;
+if (!$mock_pid) {
+	local $SIG{TERM} = sub { POSIX::_exit(0) };
+	while (1) {
+		my $from = $kintf->recv(my $request, 65535);
+		my ($type, $data) = unpack('i! a*', $request);
+		if ($type == 1) {
+			$kintf->send(pack('ii', 1, 0), 0, $from);
+			next;
+		}
+		next if $type != 3;
+		if ($data =~ /^del 42/) {
+			$kintf->send(pack('ii', 3, -Errno::ENOENT), 0, $from);
+			next;
+		}
+		my ($command) = unpack('i!', $data);
+		my $line;
+		if ($command == 2) {
+			my (undef, undef, undef, $local) = unpack('i! x![L!] i! L x12 S', $data);
+			$line = "add $local";
+		}
+		elsif ($command == 9) {
+			my (undef, undef, undef, $local) = unpack('i! i! L x12 S', $data);
+			$line = "del $local";
+		}
+		elsif ($command == 3) {
+			my @fields = unpack('i! x![L!] (i! L x12 S x[S]) i! x![L!] (i! L x12 S x[S])[2]',
+				$data);
+			$line = "to $fields[3] " . inet_ntoa(pack('L', $fields[9])) . ":$fields[10]";
+		}
+		if ($line) {
+			open(my $log, '>>', $mock_log) or POSIX::_exit(1);
+			print $log "$line\n";
+			close($log);
+		}
+		$kintf->send(pack('ii', 3, length($data)), 0, $from);
+	}
+}
+undef $kintf;
+
+# also after a failed request; the daemon has to stop before its kernel does
+END {
+	if ($mock_pid) {
+		local $?;
+		eval { NGCP::Rtpengine::AutoTest::shut_rtpe() };
+		kill('TERM', $mock_pid);
+		waitpid($mock_pid, 0);
+		unlink($mock_socket, $mock_log);
+	}
+}
+
+# what the daemon has written since the last call
+sub kernel_log {
+	Time::HiRes::usleep(300000);
+	open(my $log, '<', $mock_log) or return [];
+	chomp(my @lines = <$log>);
+	close($log);
+	unlink($mock_log);
+	# one line for each command; RTP and RTCP have the same destination here
+	my %lines = map { $_ => 1 } grep { !/:0$/ } @lines;
+	return [sort keys %lines];
+}
+
+autotest_start(qw(--config-file=none -t 42 -i 203.0.113.1 -i 2001:db8:4321::1
+			-n 2223 -f -L 7 -E --log-level-internals=7 --no-fallback
+			--nftables-chain=))
+		or die;
+
+my $kernel_port = 5000;
+for my $change ('hold', 'move') {
+	my $name = "refused $change in the kernel";
+	$kernel_port += 10;
+	($sock_a, $sock_b) = new_call(['198.51.100.23', $kernel_port],
+		['198.51.100.23', $kernel_port + 2]);
+	my $kernel_sdp = sub {
+		my ($port, $version, $direction) = @_;
+		return "v=0\r\no=- 1 $version IN IP4 198.51.100.23\r\ns=rollback\r\n"
+			. "c=IN IP4 198.51.100.23\r\nt=0 0\r\nm=audio $port RTP/AVP 0\r\n"
+			. "a=rtpmap:0 PCMU/8000\r\na=$direction\r\na=rtcp-mux\r\n";
+	};
+	my $request = sub {
+		my ($command, $sdp, %more) = @_;
+		my $response = rtpe_req($command, "$name: $command", {
+			'from-tag' => ft(), flags => ['track-state'], %more, sdp => $sdp,
+		});
+		my ($port) = $response->{sdp} =~ /^m=audio (\d+)/m;
+		return $port;
+	};
+	$port_b = $request->('offer', $kernel_sdp->($kernel_port, 1, 'sendrecv'));
+	$port_a = $request->('answer', $kernel_sdp->($kernel_port + 2, 1, 'sendrecv'),
+		'to-tag' => tt());
+	my $kernel_seq = 1000;
+	my $packets = sub {
+		for (1 .. 5) {
+			$kernel_seq++;
+			snd($sock_a, $port_a, rtp(0, $kernel_seq, $kernel_seq * 160, 0x1111, "\x55" x 160));
+			snd($sock_b, $port_b, rtp(0, $kernel_seq, $kernel_seq * 160, 0x2222, "\x66" x 160));
+			Time::HiRes::usleep(20000);
+		}
+	};
+	my $agreed = [sort("add $port_a", "add $port_b",
+		"to $port_a 198.51.100.23:" . ($kernel_port + 2),
+		"to $port_b 198.51.100.23:$kernel_port")];
+	kernel_log();
+	$packets->();
+	is_deeply(kernel_log(), $agreed, "$name: agreed state in the kernel");
+
+	$request->('offer', $kernel_sdp->($kernel_port + ($change eq 'move' ? 4 : 0), 2,
+		$change eq 'hold' ? 'sendonly' : 'sendrecv'), 'to-tag' => tt());
+	$packets->();
+	my @refused = map { /^add (\d+)/ } @{kernel_log()};
+	ok(@refused > 0, "$name: refused state in the kernel");
+
+	is(rtpe_req('rollback', "$name: rollback", {
+		'from-tag' => ft(), 'to-tag' => tt(),
+	})->{'rolled-back'}, 1, "$name: rolled back");
+	is_deeply(kernel_log(), [sort map { "del $_" } @refused],
+		"$name: the refused state is taken out");
+	$packets->();
+	is_deeply(kernel_log(), $agreed, "$name: agreed state again");
+}
+
+NGCP::Rtpengine::AutoTest::shut_rtpe();
 
 #done_testing;NGCP::Rtpengine::AutoTest::terminate('f00');exit;
 done_testing();

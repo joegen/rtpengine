@@ -88,7 +88,7 @@ include ../lib/common.Makefile
 	daemon-tests-transform daemon-tests-http daemon-tests-heuristic daemon-tests-asymmetric \
 	daemon-tests-dtx-no-shift daemon-tests-rtcp daemon-tests-redis-subscribe daemon-tests-rtp-ext daemon-tests-ssrc \
 	daemon-tests-bundle daemon-tests-dtls daemon-tests-rollback \
-	daemon-tests-rollback-redis daemon-tests-redis-srtp-index \
+	daemon-tests-rollback-redis daemon-tests-rollback-t38 daemon-tests-redis-srtp-index \
 	daemon-tests-recording daemon-tests-create daemon-tests-created-subscriptions daemon-tests-alias \
 	daemon-tests-kernel-api daemon-tests-dtmf-fanout \
 	daemon-tests-video daemon-tests-inject daemon-tests-dtx-dtmf
@@ -141,7 +141,7 @@ daemon-tests: daemon-tests-main daemon-tests-jb daemon-tests-pubsub daemon-tests
 	daemon-tests-transcode-config daemon-tests-codec-prefs daemon-tests-http daemon-tests-heuristic \
 	daemon-tests-asymmetric daemon-tests-rtcp daemon-tests-redis-subscribe daemon-tests-rtp-ext daemon-tests-ssrc \
 	daemon-tests-bundle daemon-tests-dtls daemon-tests-rollback daemon-tests-rollback-redis \
-	daemon-tests-redis-srtp-index \
+	daemon-tests-rollback-t38 daemon-tests-redis-srtp-index \
 	daemon-tests-recording daemon-tests-create daemon-tests-created-subscriptions \
 	daemon-tests-dtx daemon-tests-dtx-cn daemon-tests-dtx-no-shift daemon-tests-dtx-dtmf \
 	daemon-tests-alias \
@@ -162,6 +162,9 @@ daemon-tests-rollback-redis:	daemon-test-deps
 		perl -I../perl auto-daemon-tests-rollback-redis.pl
 	RTPE_REDIS_FORMAT=json ./auto-test-helper "$@-json" \
 		perl -I../perl auto-daemon-tests-rollback-redis.pl
+
+daemon-tests-rollback-t38:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-rollback-t38.pl
 
 daemon-tests-redis-srtp-index:	daemon-test-deps
 	RTPE_REDIS_FORMAT=native ./auto-test-helper "$@-native" \

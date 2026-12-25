@@ -32,6 +32,7 @@
 #include "ssrc.h"
 #include "main.h"
 #include "codec.h"
+#include "audio_player.h"
 #include "sdp.h"
 
 typedef union {
@@ -2941,6 +2942,9 @@ static str redis_encode_json_ml(ng_parser_ctx_t *ctx, call_t *c, void **to_free,
 		if (media->endpoint_map)
 			JSON_SET_SIMPLE("endpoint_map", "%u",
 					media->endpoint_map->unique_id);
+		// the name of an OSRTP protocol is the one of the plain protocol
+		if (media->protocol && media->protocol->osrtp)
+			JSON_SET_SIMPLE("osrtp", "%u", 1);
 
 		unsigned int num_cands = 0;
 		for (__auto_type m = media->ice_candidates.head; m; m = m->next)
@@ -2977,6 +2981,15 @@ static str redis_encode_json_ml(ng_parser_ctx_t *ctx, call_t *c, void **to_free,
 		snprintf(tmp, sizeof(tmp), "offered_payload_types-%u", media->unique_id);
 		inner = parser->dict_add_list_dup(root, tmp);
 		redis_encode_codec_store(parser, inner, &media->offered_codecs);
+
+		snprintf(tmp, sizeof(tmp), "payload_type_marks-%u", media->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		for (__auto_type l = media->codecs.codec_prefs.head; l; l = l->next) {
+			const rtp_payload_type *pt = l->data;
+			if (pt->for_transcoding || pt->accepted)
+				JSON_ADD_LIST_STRING("%i/%u/%u", pt->payload_type,
+						pt->for_transcoding, pt->accepted);
+		}
 
 		IQUEUE_FOREACH(&media->streams, ps) {
 			if (!ps->media)
@@ -3265,6 +3278,9 @@ static void snapshot_apply_stream(call_t *c, struct packet_stream *ps,
 		ps->selected_sfd = want_sfd;
 	}
 
+	// a socket that is selected again can still have its old kernel entry
+	__unkernelize(ps, "rollback");
+
 	// propagated rather than ignored, so a malformed snapshot isn't applied piecemeal
 	if (redis_decode_stream_fields(ps, rh))
 		return;
@@ -3304,6 +3320,22 @@ static void snapshot_apply_media_crypto(struct call_media *m, const struct redis
 		ZERO(m->fingerprint);
 }
 
+static const char *snapshot_payload_type_marks_iter(str *val, unsigned int idx, helper_arg arg) {
+	struct codec_store *cs = arg.generic;
+	str *marks = redis_parser->unescape(val->s, val->len);
+	int payload_type;
+	unsigned int for_transcoding, accepted;
+	if (sscanf(marks->s, "%d/%u/%u", &payload_type, &for_transcoding, &accepted) == 3) {
+		rtp_payload_type *pt = t_hash_table_lookup(cs->codecs, GINT_TO_POINTER(payload_type));
+		if (pt) {
+			pt->for_transcoding = !!for_transcoding;
+			pt->accepted = !!accepted;
+		}
+	}
+	g_free(marks);
+	return NULL;
+}
+
 static void snapshot_apply_media_codecs(struct call_media *m, parser_arg root) {
 	static const struct {
 		const char *key;
@@ -3312,6 +3344,11 @@ static void snapshot_apply_media_codecs(struct call_media *m, parser_arg root) {
 		{ "payload_types-%u",         G_STRUCT_OFFSET(struct call_media, codecs) },
 		{ "offered_payload_types-%u", G_STRUCT_OFFSET(struct call_media, offered_codecs) },
 	};
+
+	/* The handlers stay, as other threads can still refer to them. Their timers read the
+	 * codec lists, so they have to end first. snapshot_update_codec_handlers() starts them
+	 * again. */
+	codec_handlers_stop(&m->codec_handlers_store, NULL, false);
 
 	for (unsigned int i = 0; i < G_N_ELEMENTS(stores); i++) {
 		char key[64];
@@ -3325,7 +3362,12 @@ static void snapshot_apply_media_codecs(struct call_media *m, parser_arg root) {
 		redis_decode_codec_store(redis_parser, list, cs);
 	}
 
-	codec_handlers_free(m);
+	char key[64];
+	snprintf(key, sizeof(key), "payload_type_marks-%u", m->unique_id);
+	parser_arg marks = redis_parser->dict_get_expect(root, key, BENCODE_LIST);
+	if (marks.gen)
+		redis_parser->list_iter(redis_parser, marks, snapshot_payload_type_marks_iter, NULL,
+				&m->codecs);
 }
 
 static void snapshot_apply_media_ice(struct call_media *m, const struct redis_hash *rh,
@@ -3408,6 +3450,15 @@ static void snapshot_apply_media(call_t *c, struct call_media *m,
 
 	if (redis_decode_media_fields(m, rh))
 		return;
+
+	if (m->protocol && m->protocol->osrtp_proto && !redis_hash_get_int64_t(&iv, rh, "osrtp") && iv)
+		m->protocol = &transport_protocols[m->protocol->osrtp_proto];
+
+	// before the codec lists, which are decoded for this type
+	if (!redis_hash_get_str(&s, rh, "type")) {
+		memory_arena_str_cpy_free(&m->type, &s);
+		m->type_id = codec_get_type(&m->type);
+	}
 
 	// assigned unconditionally: these are written only when set, so an absent key
 	// means the rejected offer put it there and it has to go
@@ -3516,6 +3567,49 @@ static void snapshot_apply_streams(call_t *c, struct call_monologue *ml, parser_
 	}
 }
 
+struct snapshot_codec_pair {
+	struct call_media *source;
+	struct call_media *sink;
+};
+
+static void snapshot_add_codec_pair(GArray *pairs, struct call_media *source, struct call_media *sink) {
+	// the helpers of a remote 'transform' are managed by the handlers themselves
+	if (!source->monologue || !sink->monologue)
+		return;
+	if (str_eq(&source->monologue->tag, "transform handler")
+			|| str_eq(&sink->monologue->tag, "transform handler"))
+		return;
+	struct snapshot_codec_pair pair = { .source = source, .sink = sink };
+	g_array_append_val(pairs, pair);
+}
+
+/* Updates the codec handlers to the restored codec lists, as an offer/answer does. All
+ * pairs are collected first, as an update can add to the subscriptions. */
+static void snapshot_update_codec_handlers(struct call_monologue *const mls[2], const bool live[2]) {
+	g_autoptr(GArray) pairs = g_array_new(false, false, sizeof(struct snapshot_codec_pair));
+
+	for (unsigned int i = 0; i < 2; i++) {
+		if (!live[i])
+			continue;
+		for (unsigned int j = 0; j < mls[i]->medias->len; j++) {
+			struct call_media *m = mls[i]->medias->pdata[j];
+			if (!m)
+				continue;
+			IQUEUE_FOREACH(&m->media_subscriptions, ms)
+				snapshot_add_codec_pair(pairs, ms->media, m);
+			IQUEUE_FOREACH(&m->media_subscribers, ms)
+				snapshot_add_codec_pair(pairs, m, ms->media);
+		}
+	}
+
+	for (unsigned int i = 0; i < pairs->len; i++) {
+		struct snapshot_codec_pair *pair = &g_array_index(pairs, struct snapshot_codec_pair, i);
+		codec_handlers_update(pair->source, pair->sink, .reset_transcoding = true);
+	}
+	for (unsigned int i = 0; i < pairs->len; i++)
+		audio_player_activate(g_array_index(pairs, struct snapshot_codec_pair, i).sink);
+}
+
 bool redis_snapshot_apply(call_t *c, struct call_monologue *a, struct call_monologue *b) {
 	struct call_monologue *mls[2] = { a, b };
 	struct redis_parsed_record parsed[2] = {0};
@@ -3537,8 +3631,15 @@ bool redis_snapshot_apply(call_t *c, struct call_monologue *a, struct call_monol
 	if (!live[0] && !live[1])
 		goto out;
 
-	// order matters: monologues need the medias, subscriptions need the
-	// monologues, and initialising the streams needs both
+	// first, as this works on the sockets that are selected now
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
+		if (live[i])
+			__monologue_unconfirm(mls[i], "rollback");
+	}
+
+	// order matters: monologues need the medias, the codec handlers need the codec
+	// lists and flags of both sides, subscriptions need the monologues and the
+	// handlers, and initialising the streams needs all of them
 	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
 		if (!live[i])
 			continue;
@@ -3551,6 +3652,8 @@ bool redis_snapshot_apply(call_t *c, struct call_monologue *a, struct call_monol
 		redis_parser = parsed[i].parser;
 		snapshot_apply_monologues(mls[i], root[i]);
 	}
+
+	snapshot_update_codec_handlers(mls, live);
 
 	update_init_monologue_subscribers(a, OP_OFFER);
 	update_init_monologue_subscribers(b, OP_ANSWER);

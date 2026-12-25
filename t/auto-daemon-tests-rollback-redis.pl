@@ -498,8 +498,14 @@ my $up_rollback = rtpe_req('rollback', 'upgrade: rollback', {
 	'call-id' => $up_call, 'from-tag' => $up_from, 'to-tag' => $up_to,
 });
 is($up_rollback->{'rolled-back'}, 1, 'upgrade rollback applied');
-is_deeply(durable_state(redis_record_after($before_up)),
-	durable_state($plain_record),
+# The o= version is the one value that stays: the rejected offer was sent, so its
+# version must not be used again.
+my $up_expected = durable_state($plain_record);
+my $up_version = $upgraded->{'tag-1'}{last_sdp_orig_version_num};
+is(decode($up_version), 5, 'the rejected offer raised the o= version');
+$up_expected->{'tag-1'} = { %{$up_expected->{'tag-1'}},
+	last_sdp_orig_version_num => $up_version };
+is_deeply(durable_state(redis_record_after($before_up)), $up_expected,
 	'rollback removes DTLS state the rejected offer introduced');
 
 # --- the snapshot-only state has to survive a rollback too ---
