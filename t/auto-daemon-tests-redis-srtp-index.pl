@@ -331,6 +331,15 @@ is_deeply(egress_ssrcs($query, $to_tag), [], 'no egress SSRC created toward B');
 srtp_rcv($sock_a, $port_b, rtpm(8, 3, $ts, $ssrc, "\x00" x 160), $srtp_ctx_a);
 is($srtp_ctx_a->{roc}, 1, 'receiver still at ROC 1');
 
+# A gets a new address and B accepts it: the key stays, so the ROC does too.
+my ($sock_a_moved) = new_call_nc([qw(198.51.100.1 7308)]);
+($resp) = redis_rtpe_req('offer', 'offer with a new address', { %offer, 'to-tag' => $to_tag,
+	sdp => $sdp_a =~ s/m=audio 7300/m=audio 7308/r });
+($resp) = redis_rtpe_req('answer', 'answer to the new address', \%answer);
+like($resp->{sdp}, qr/inline:\Q$key_to_a\E/, 'the key toward A stays');
+     snd($sock_b, $port_a, rtp(8, 4, $ts + 160, $ssrc, "\x00" x 160));
+srtp_rcv($sock_a_moved, $port_b, rtpm(8, 4, $ts + 160, $ssrc, "\x00" x 160), $srtp_ctx_a);
+
 
 # A record written by a node without ssrc_out_table lists restores as before:
 # each ingress entry is looked up in both hashes of its media.

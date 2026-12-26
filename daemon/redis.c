@@ -2155,9 +2155,10 @@ static const struct ssrc_table_keys ssrc_table_keys_out = {
 	.payload_type = "out_payload_type",
 };
 
-/* An offer with a new address sets the counter back, and packets go on. The lower 16 bits
- * of the live counter are those of the last packet: take the value nearest to the saved one
- * that has them. */
+/* An offer with a new address and another suite sets the egress counter back; a packet with
+ * a new key of the peer whose rollover count starts at zero sets the ingress one back.
+ * Packets go on. The lower 16 bits of the live counter are those of the last packet: take
+ * the value nearest to the saved one that has them. */
 static unsigned int restored_ext_seq(unsigned int live, unsigned int saved) {
 	if (!live)
 		return saved; // no packet since then

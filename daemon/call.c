@@ -1035,7 +1035,8 @@ static void __fill_stream(struct packet_stream *ps, const struct endpoint *epp, 
 		ps->endpoint = ep;
 
 		if (PS_ISSET(ps, FILLED) && !MEDIA_ISSET(media, DTLS)) {
-			/* we reset crypto params whenever the endpoint changes */
+			/* we reset crypto params whenever the endpoint changes; the egress SRTP
+			 * index goes on when our key stays */
 			call_stream_crypto_reset(ps);
 			dtls_shutdown(ps);
 		}
@@ -1068,18 +1069,31 @@ static void __fill_stream(struct packet_stream *ps, const struct endpoint *epp, 
 static void call_stream_crypto_reset(struct packet_stream *ps) {
 	ilog(LOG_DEBUG, "Resetting crypto context");
 
+	struct call_media *media = ps->media;
+	struct crypto_params_sdes *cps_in = media->sdes_in.head ? media->sdes_in.head->data : NULL;
+	struct crypto_params_sdes *cps_out = media->sdes_out.head ? media->sdes_out.head->data : NULL;
+
+	/* RFC 3711 9.1: with the same key, no index may be used again. Checked before
+	 * crypto_reset(), which forgets the key in use. */
+	bool keep_out = cps_out && !crypto_params_cmp(&ps->crypto.params, &cps_out->params);
+	/* the authentication tag shows which rollover count a packet has */
+	bool keep_in = cps_in && !cps_in->params.session_params.unauthenticated_srtp;
+
 	crypto_reset(&ps->crypto);
 
-	struct call_media *media = ps->media;
+	if (!PS_ISSET(ps, RTP))
+		return;
 
-	if (PS_ISSET(ps, RTP)) {
+	if (!keep_in) {
 		mutex_lock(&media->ssrc_hash_in.lock);
 		for (GList *l = media->ssrc_hash_in.nq.head; l; l = l->next) {
 			struct ssrc_entry_call *se = l->data;
 			atomic_set_na(&se->stats->ext_seq, 0);
 		}
 		mutex_unlock(&media->ssrc_hash_in.lock);
+	}
 
+	if (!keep_out) {
 		mutex_lock(&media->ssrc_hash_out.lock);
 		for (GList *l = media->ssrc_hash_out.nq.head; l; l = l->next) {
 			struct ssrc_entry_call *se = l->data;
